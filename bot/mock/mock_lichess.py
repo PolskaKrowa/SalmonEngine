@@ -5,9 +5,11 @@ salmonbot WITHOUT touching lichess.org (the sandbox has no outbound access
 to lichess, and tests shouldn't need real tokens).
 
 Implements exactly the endpoints salmonbot uses:
-  GET  /api/account (and /api/account/me)  (title BOT + perfs)
+  GET  /api/account                  (title BOT + perfs)
   GET  /api/account/playing         (correspondence checkin / rejoin)
-  GET  /api/bot/account/stream      (challenge / gameStart / gameFinish)
+  GET  /api/stream/event             (challenge / gameStart / gameFinish —
+                                      the REAL lichess endpoint; the legacy
+                                      /api/bot/account/stream alias also works)
   GET  /api/bot/game/stream/{gid}   (gameFull / gameState / chatLine)
   POST /api/bot/game/{gid}/move/{m} (validated with python-chess)
   POST /api/bot/game/{gid}/chat
@@ -15,7 +17,9 @@ Implements exactly the endpoints salmonbot uses:
   POST /api/bot/game/{gid}/takeback/{accept,decline}
   POST /api/challenge/{id}/accept  and  /decline
   POST /api/bot/account/upgrade
-  GET  /api/bot/users               (matchmaking opponent list)
+  GET  /api/bot/online?nb=512       (matchmaking opponents, NDJSON —
+                                      the REAL endpoint; /api/bot/users alias
+                                      returns a JSON array)
 
 Online-book endpoints (all on the same port; salmon.*_base points here):
   GET  /cdb.php?action=query|querybest|querypv|queryall&board=FEN
@@ -407,12 +411,24 @@ class Handler(BaseHTTPRequestHandler):
                           "speed": ("correspondence" if not g.clock_ms else "blitz")}
                          for g in GAMES.values() if g.status == "started"]
             self._json(200, {"nowPlaying": games})
-        elif path == "/api/bot/users":
-            self._json(200, [
+        elif path in ("/api/bot/users", "/api/bot/online"):
+            # real lichess: GET /api/bot/online returns NDJSON, one user per line
+            users = [
                 {"id": "other1", "username": "OtherBot", "title": "BOT",
                  "perfs": {"blitz": {"rating": 1500}}},
-            ])
-        elif path == "/api/bot/account/stream":
+                {"id": "other2", "username": "SecondBot", "title": "BOT",
+                 "perfs": {"blitz": {"rating": 1600}}},
+            ]
+            if path == "/api/bot/users":
+                self._json(200, users)
+            else:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-ndjson")
+                self.end_headers()
+                for u in users:
+                    self.wfile.write((json.dumps(u) + "\n").encode())
+        elif path in ("/api/bot/account/stream", "/api/stream/event"):
+            # /api/stream/event is the real endpoint lichess serves
             q = queue.Queue()
             with LOCK:
                 EVENTS.append(q)

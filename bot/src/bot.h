@@ -37,7 +37,7 @@
 #include "types.h"
 
 #define BOT_NAME    "SalmonBot"
-#define BOT_VERSION "2.0.0"
+#define BOT_VERSION "2.0.1"
 
 /* ── configuration (config.yml, lichess-bot schema) ──────────────── */
 
@@ -288,11 +288,14 @@ typedef struct {
     int   fd;
     char  carry[65536];  /* read-ahead buffer for lines */
     int   carry_len;
+    int   http_status;    /* HTTP code captured from curl -w at stream end (0=unknown) */
 } HttpStream;
 
 HttpStream *http_stream_open(const char *url, const char *token);
 /* Returns >0 len, 0 timeout, -1 EOF/death. */
 int   http_stream_getline(HttpStream *s, char *buf, int cap, int timeout_ms);
+/* HTTP status of the last finished stream transfer (0 = not captured). */
+int   http_stream_last_status(const HttpStream *s);
 void  http_stream_close(HttpStream *s);
 
 /* lichess conveniences (implemented in http.c on top of http_request) */

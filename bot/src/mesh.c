@@ -91,8 +91,10 @@ bool mesh_init(void) {
             zmq_close(z_dealer);
             z_dealer = NULL;
         } else {
-            LOGI("DEALER connected to peer %s (id '%s')",
-                 g_cfg.salmon.mesh_peer, g_cfg.salmon.node_id);
+            /* ZeroMQ connects asynchronously: this does NOT mean the peer is
+             * reachable.  Watch for "mesh: peer '...' is reachable" in the log. */
+            LOGI("DEALER dialing peer %s (async; first heartbeat confirms it)",
+                 g_cfg.salmon.mesh_peer);
         }
     }
     return true;

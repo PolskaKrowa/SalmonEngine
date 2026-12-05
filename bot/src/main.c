@@ -374,15 +374,21 @@ static void challenge_decide(JVal *challenge) {
 static void *event_thread(void *arg) {
     (void)arg;
     atomic_store(&g_ev_stop, false);
-    int backoff = 0;
+    int  backoff     = 0;      /* extra reconnect delay, grows to 30s */
+    int  quick_drops = 0;      /* consecutive streams that died <8s after open */
+    long opened_ms   = 0;
 
     while (!atomic_load(&g_ev_stop) && !g_stop) {
-        HttpStream *hs = lichess_stream_open("/api/bot/account/stream");
+        /* lichess's event stream endpoint: GET /api/stream/event.
+         * (NOT /api/bot/account/stream — that path does not exist upstream;
+         * it 404s and made the bot loop "open -> dropped" forever.) */
+        HttpStream *hs = lichess_stream_open("/api/stream/event");
         if (!hs) {
             msleep(3000);
             continue;
         }
         backoff = 0;
+        opened_ms = now_ms();
         LOGI("event stream open");
         char line[65536];
         while (!atomic_load(&g_ev_stop) && !g_stop) {
@@ -393,7 +399,10 @@ static void *event_thread(void *arg) {
 
             JVal *j = json_parse(line);
             if (!j) continue;
+            const char *err = j_gets(j, "error");
             const char *t = j_gets(j, "type");
+            if (err && !t)
+                LOGW("event stream: server error response: %s", err);
             if (strcmp(t ? t : "", "challenge") == 0) {
                 JVal *ch = j_get(j, "challenge");
                 if (ch) challenge_decide(ch);
@@ -422,10 +431,46 @@ static void *event_thread(void *arg) {
             }
             json_free(j);
         }
+
+        if (atomic_load(&g_ev_stop) || g_stop) {
+            /* deliberate shutdown / leadership step-down: not a drop */
+            http_stream_close(hs);
+            break;
+        }
+
+        int  status  = http_stream_last_status(hs);
+        long life_s   = (now_ms() - opened_ms) / 1000;
         http_stream_close(hs);
-        LOGW("event stream dropped; reconnect in %ds", 3 + backoff);
-        msleep((3 + backoff) * 1000);
-        if (backoff < 10) backoff++;
+
+        char stbuf[40];
+        if (status) snprintf(stbuf, sizeof stbuf, "HTTP %d", status);
+        else snprintf(stbuf, sizeof stbuf, "no HTTP response (network error?)");
+
+        int wait_s;
+        if (status == 401 || status == 403) {
+            LOGE("event stream rejected (%s) — token invalid/expired or missing "
+                 "'bot:play' scope; retrying in 60s", stbuf);
+            wait_s = 60;
+        } else if (status == 429) {
+            LOGW("event stream rate-limited (%s) — lichess throttles this endpoint "
+                 "when reconnects are frequent; backing off 120s", stbuf);
+            wait_s = 120;
+        } else {
+            wait_s = 3 + backoff;
+            if (backoff < 30) backoff++;
+            LOGW("event stream dropped after %lds (%s); reconnect in %ds",
+                 life_s, stbuf, wait_s);
+            if (life_s < 8) {
+                if (++quick_drops >= 3)
+                    LOGW("event stream keeps dying within seconds — lichess allows "
+                         "one event stream per account: check that no other "
+                         "salmonbot instance (or both mesh nodes thinking they are "
+                         "leader) opens the same account's stream");
+            } else {
+                quick_drops = 0;
+            }
+        }
+        msleep(wait_s * 1000);
     }
     atomic_store(&g_ev_running, false);
     return NULL;
@@ -557,26 +602,33 @@ static void matchmaking_tick(void) {
     if (g_last_matchmaking_ms == 0) { g_last_matchmaking_ms = now; return; }
     if (now - g_last_matchmaking_ms < idle_needed) return;
 
-    /* pick a random online bot */
+    /* pick a random online bot: GET /api/bot/online?nb=512 — NDJSON,
+     * one user object per line (the old /api/bot/users path is not real) */
     char body[262144];
-    int code = lichess_get("/api/bot/users", body, sizeof body);
-    if (code != 200) { LOGW("matchmaking: /api/bot/users -> HTTP %d", code); return; }
-    JVal *j = json_parse(body);
-    if (!j || j->t != JT_ARR || !j->child) { if (j) json_free(j); return; }
+    int code = lichess_get("/api/bot/online?nb=512", body, sizeof body);
+    if (code != 200) { LOGW("matchmaking: /api/bot/online -> HTTP %d", code); return; }
 
-    int n_bots = j_len(j);
-    if (n_bots <= 0) { json_free(j); return; }
+    JVal *bots[512];
+    int n_bots = 0;
+    for (char *p = body; *p && n_bots < 512; ) {
+        char *nl = strchr(p, '\n');
+        if (nl) *nl = '\0';
+        str_trim(p);
+        if (*p) {
+            JVal *b = json_parse(p);
+            if (b) bots[n_bots++] = b;
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
 
     /* my rating for the chosen perf (approximate with blitz) */
     int my_rating = cfg_perf_rating("blitz");
     if (my_rating < 0) my_rating = 1500;
 
     int tries = 0;
-    while (tries++ < 10) {
-        int idx = rand() % n_bots;
-        JVal *b = j->child;
-        for (int i = 0; i < idx && b; i++) b = b->next;
-        if (!b) break;
+    while (tries++ < 10 && n_bots > 0) {
+        JVal *b = bots[rand() % n_bots];
         const char *uname = j_gets(b, "username");
         if (!uname || !uname[0]) continue;
         if (g_my_username[0] && strcasecmp(uname, g_my_username) == 0) continue;
@@ -611,18 +663,17 @@ static void matchmaking_tick(void) {
              uname, it, ic, rated ? "rated" : "casual", rc);
         break;
     }
-    json_free(j);
+    for (int i = 0; i < n_bots; i++) json_free(bots[i]);
     g_last_matchmaking_ms = now;
 }
 
 /* ─────────────────────────────────────────────────────────────────── */
 /* profile / upgrade */
 
-static bool fetch_my_profile(bool *is_bot) {
+static bool fetch_my_profile(bool *is_bot, bool *auth_rejected) {
     char body[8192];
+    *auth_rejected = false;
     int code = lichess_get("/api/account", body, sizeof body);
-    if (code != 200)
-        code = lichess_get("/api/account/me", body, sizeof body);   /* fallback */
     if (code == 200) {
         JVal *j = json_parse(body);
         if (j) {
@@ -645,6 +696,12 @@ static bool fetch_my_profile(bool *is_bot) {
             LOGI("logged in as '%s' (%s)", g_my_username, *is_bot ? "BOT" : "human?");
             return true;
         }
+    }
+    if (code == 401 || code == 403) {
+        *auth_rejected = true;
+        LOGE("lichess rejected the token (HTTP %d) — check the token in "
+             "config.yml and its scopes (needs bot:play)", code);
+        return false;
     }
     LOGW("could not fetch profile (HTTP %d)", code);
     return false;
@@ -780,9 +837,12 @@ int main(int argc, char **argv) {
              g_cfg.salmon.mesh_peer,
              g_cfg.salmon.partition ? "on" : "off");
 
-    bool is_bot = false;
-    if (!fetch_my_profile(&is_bot))
+    bool is_bot = false, auth_rejected = false;
+    if (!fetch_my_profile(&is_bot, &auth_rejected)) {
+        if (auth_rejected)
+            return 1;   /* loud error already logged */
         LOGW("continuing without profile (colour detection will guess)");
+    }
     if (!is_bot) {
         if (do_upgrade) {
             int code = lichess_post("/api/bot/account/upgrade", NULL);
@@ -813,6 +873,9 @@ int main(int argc, char **argv) {
     long boot = now_ms();
     long last_checkin = now_ms();
     bool was_leader = false;
+    bool peer_was_avail = false;
+    bool warned_no_peer = false;
+    long last_mesh_log = now_ms();
 
     /* main loop */
     for (;;) {
@@ -827,6 +890,34 @@ int main(int argc, char **argv) {
         if (now_ms() - last_hb > g_cfg.salmon.hb_interval_ms) {
             mesh_send_hb();
             last_hb = now_ms();
+        }
+
+        /* mesh peer state transitions + periodic status (observability) */
+        if (g_cfg.salmon.mesh_peer[0]) {
+            bool avail = mesh_peer_available();
+            if (avail && !peer_was_avail)
+                LOGI("mesh: peer '%s' is reachable (heartbeats flowing)",
+                     g_mesh.peer_id[0] ? g_mesh.peer_id : "?");
+            if (!avail && peer_was_avail)
+                LOGW("mesh: peer '%s' unseen for %dms — treating as dead; "
+                     "survivor takes over the games",
+                     g_mesh.peer_id, g_cfg.salmon.peer_timeout_ms);
+            peer_was_avail = avail;
+
+            if (!avail && !warned_no_peer && !g_mesh.peer_id[0] &&
+                now_ms() - boot > 20000) {
+                LOGW("mesh: no heartbeat from any peer after 20s — check "
+                     "mesh_listen/mesh_peer addresses, firewall and that both "
+                     "nodes are running");
+                warned_no_peer = true;
+            }
+            if (now_ms() - last_mesh_log > 60000) {
+                last_mesh_log = now_ms();
+                if (avail)
+                    LOGI("mesh: peer '%s' alive (load %d/%d) — %s",
+                         g_mesh.peer_id, mesh_peer_load(), mesh_peer_max(),
+                         mesh_i_am_leader() ? "I am leader" : "peer is leader");
+            }
         }
 
         /* mesh inbox (acks / nacks) */

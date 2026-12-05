@@ -13,17 +13,17 @@ plus SalmonBot-only extras under `salmon:`. Upstream's real
 
 ```
         ┌──────────── machine 1 (node "alpha") ────────────┐
-        │ salmonbot ── ROUTER :5555   ┌──────────────┐     │
-        │  ├─ lichess event stream    │ salmonengine │     │ ← one engine
-        │  ├─ game threads × N        └──────────────┘     │   per game
+        │ salmonbot ── ROUTER :5555   ┌──────────────┐    │
+        │  ├─ lichess event stream    │ salmonengine │    │ ← one engine
+        │  ├─ game threads × N        └──────────────┘    │   per game
         │  └─ chat + blunder coaching                      │
-        └───────────────────────┬──────────────────────────┘
+        └───────────────────────┬─────────────────────────┘
                                 │ ZeroMQ (assign/ack/hb)
         ┌──────────── machine 2 (node "beta") ─────────────┐
         │ salmonbot ── ROUTER :5556   ┌──────────────┐     │
         │  ├─ game threads × N        │ salmonengine │     │
         │  └─ chat + blunder coaching └──────────────┘     │
-        └──────────────────────────────────────────────────┘
+        └───────────────────────────────────────────────────┘
 ```
 
 Both machines hold tokens of the **same Lichess bot account**.  The node with
@@ -179,11 +179,24 @@ if coaching was on.
   load + capacity), `assign`/`ack`/`nack` for game partitioning, `bye` for
   clean shutdown.  Leader election = lowest live `node_id`; 15 s peer
   timeout triggers failover; the loser steps down on the next heartbeat.
-- **Lichess wire format** matched to the official spec: game stream moves
-  are UCI with **king-to-rook castling** (e1h1) — accepted and normalised to
-  the engine's e1g1, and our castling POSTs fall back to king-to-rook if
-  lichess ever rejects e1g1.  NDJSON streams are long-lived `curl -N`
-  subprocesses; state is re-derived from the authoritative full move list
+  Mesh health is now logged explicitly: `mesh: peer 'X' is reachable`
+  on the first heartbeat, a warning when a peer goes silent, a 60 s status
+  line (`peer alive, load, who leads`), and a `no heartbeat from any peer
+  after 20s` warning when the mesh never comes up — check mesh_listen /
+  mesh_peer / firewall when you see it.
+- **Lichess wire format** matched to the official spec: the event stream
+  is `GET /api/stream/event` (v2.0.1 — the previously used
+  `/api/bot/account/stream` does not exist upstream and 404s), online-bot
+  matchmaking opponents come from `GET /api/bot/online` (NDJSON).  Game
+  stream moves are UCI with **king-to-rook castling** (e1h1) — accepted and
+  normalised to the engine's e1g1, and our castling POSTs fall back to
+  king-to-rook if lichess ever rejects e1g1.  NDJSON streams are long-lived
+  `curl -N` subprocesses that append the HTTP status as their final line
+  (via `-w`), so every reconnect logs *why* the stream died (401/403 =
+  token problem, 429 = rate limited → 120 s backoff, 0 = network); the
+  event stream also warns when it keeps dying within seconds, which is the
+  signature of a second instance fighting over the same account.  State is
+  re-derived from the authoritative full move list
   on every event, so stream reconnects are crash-proof.  On startup and
   every `checkin_period` the leader rescans `/api/account/playing` and
   rejoins games neither node knows about (crash recovery).

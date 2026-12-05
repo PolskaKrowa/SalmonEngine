@@ -918,6 +918,20 @@ void *game_thread(void *arg) {
         }
         if (n < 0) {
             /* stream died: game over closes the stream too */
+            int st = http_stream_last_status(g.hs);
+            if (st == 404) {
+                LOGW("[%s] game stream gone (HTTP 404) — closing", g.game_id);
+                g.over = true;
+                snprintf(g.final_status, sizeof g.final_status, "aborted");
+                break;
+            }
+            if (st == 401 || st == 403) {
+                LOGE("[%s] game stream auth error (HTTP %d) — closing",
+                     g.game_id, st);
+                g.over = true;
+                snprintf(g.final_status, sizeof g.final_status, "aborted");
+                break;
+            }
             if (++reconnects > 10) break;
             http_stream_close(g.hs);
             g.hs = NULL;

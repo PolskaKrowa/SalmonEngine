@@ -29,6 +29,13 @@ void url_encode(const char *src, char *dst, size_t cap) {
 
 /* ── one-shot requests ───────────────────────────────────────────── */
 
+/* curl user agent (stack buffer of caller must outlive fork/exec) */
+static const char *user_agent(char *buf, size_t cap) {
+    snprintf(buf, cap, "%s/%s user:%s", BOT_NAME, BOT_VERSION,
+             (g_my_username[0] ? g_my_username : "unknown"));
+    return buf;
+}
+
 int http_request(const char *method, const char *url, const char *token,
                  char *const *form_fields, char *resp_body, size_t resp_cap,
                  int total_timeout_ms) {
@@ -41,13 +48,16 @@ int http_request(const char *method, const char *url, const char *token,
     }
     n += 2 + 2 + 1;  /* -w fmt, --max-time, T, url */
 
-    char tmo[16], urlbuf[1024];
+    char tmo[16], urlbuf[1024], ua[96];
     snprintf(tmo, sizeof tmo, "%d", total_timeout_ms / 1000 + 1);
+    user_agent(ua, sizeof ua);
 
     char *argv[64];
     int   ai = 0;
     argv[ai++] = (char *)"curl";
     argv[ai++] = (char *)"-sS";
+    argv[ai++] = (char *)"-A";
+    argv[ai++] = ua;
     argv[ai++] = (char *)"-X";
     argv[ai++] = (char *)method;
     if (token && *token) {
@@ -58,7 +68,7 @@ int http_request(const char *method, const char *url, const char *token,
     }
     if (form_fields) {
         for (int i = 0; form_fields[i]; i++) {
-            if (ai >= 60) break;
+            if (ai >= 58) break;
             argv[ai++] = (char *)"--data-urlencode";
             argv[ai++] = form_fields[i];
         }
@@ -122,21 +132,29 @@ int http_request(const char *method, const char *url, const char *token,
 /* ── long-lived streams ──────────────────────────────────────────── */
 
 HttpStream *http_stream_open(const char *url, const char *token) {
-    char authhdr[512];   /* stack: valid across fork() */
+    char authhdr[512], ua[96];   /* stack: valid across fork() */
     snprintf(authhdr, sizeof authhdr, "Authorization: Bearer %s", token ? token : "");
+    user_agent(ua, sizeof ua);
 
     char urlbuf[1024];
     strncpy(urlbuf, url, sizeof urlbuf - 1);
+    urlbuf[sizeof urlbuf - 1] = '\0';
 
     char *argv[16];
     int   ai = 0;
     argv[ai++] = (char *)"curl";
     argv[ai++] = (char *)"-sS";
     argv[ai++] = (char *)"-N";               /* no buffering */
+    argv[ai++] = (char *)"-A";
+    argv[ai++] = ua;
     argv[ai++] = (char *)"--connect-timeout";
     argv[ai++] = (char *)"15";
     argv[ai++] = (char *)"-H";
     argv[ai++] = authhdr;
+    /* after the body ends, curl appends "\n<http_code>" as the final line;
+     * http_stream_getline() captures it into s->http_status for diagnostics */
+    argv[ai++] = (char *)"-w";
+    argv[ai++] = (char *)"\n%{http_code}";
     argv[ai++] = urlbuf;
     argv[ai] = NULL;
 
@@ -147,10 +165,32 @@ HttpStream *http_stream_open(const char *url, const char *token) {
     return s;
 }
 
+int http_stream_last_status(const HttpStream *s) {
+    return s ? s->http_status : 0;
+}
+
 int http_stream_getline(HttpStream *s, char *buf, int cap, int timeout_ms) {
-    if (!s || s->fd < 0) return -1;
-    return fd_readline(s->fd, buf, cap, timeout_ms,
-                       s->carry, &s->carry_len, (int)sizeof s->carry);
+    for (;;) {
+        if (!s || s->fd < 0) return -1;
+        int n = fd_readline(s->fd, buf, cap, timeout_ms,
+                            s->carry, &s->carry_len, (int)sizeof s->carry);
+        if (n > 0 && n == 3 && buf[0] >= '0' && buf[0] <= '9' &&
+                buf[1] >= '0' && buf[1] <= '9' && buf[2] >= '0' && buf[2] <= '9') {
+            s->http_status = atoi(buf);   /* curl -w write-out at transfer end */
+            continue;
+        }
+        if (n < 0 && s->carry_len > 0) {
+            /* EOF: leftover unterminated bytes = curl's -w write-out
+             * ("\n%{http_code}" has no trailing newline). NDJSON bodies
+             * always end with \n, so this tail can only be the status. */
+            if (s->carry_len == 3 && s->carry[0] >= '0' && s->carry[0] <= '9' &&
+                    s->carry[1] >= '0' && s->carry[1] <= '9' &&
+                    s->carry[2] >= '0' && s->carry[2] <= '9')
+                s->http_status = atoi(s->carry);
+            s->carry_len = 0;
+        }
+        return n;
+    }
 }
 
 void http_stream_close(HttpStream *s) {

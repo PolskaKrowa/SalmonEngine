@@ -40,6 +40,7 @@
 
 #include "eval.h"
 #include "bitboard.h"
+#include "simd.h"
 #include <string.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -452,19 +453,37 @@ static const int * const MOB_EG_TABLE[6] = {
     NULL, MOB_KNIGHT_EG, MOB_BISHOP_EG, MOB_ROOK_EG, MOB_QUEEN_EG, NULL};
 static const int MOB_MAX[6] = {0, 8, 13, 14, 27, 0};
 
-/* Table-of-tables for quick lookup */
-static const int * const PST_MG[6] = {
+/* Table-of-tables for quick lookup.
+ * NON-STATIC: simd.c reads these when building its flat gather tables
+ * (see simd.h); the EVAL_DEBUG path below also reads them directly. */
+const int * const PST_MG[6] = {
     PST_PAWN_MG, PST_KNIGHT_MG, PST_BISHOP_MG,
     PST_ROOK_MG, PST_QUEEN_MG,  PST_KING_MG
 };
-static const int * const PST_EG[6] = {
+const int * const PST_EG[6] = {
     PST_PAWN_EG, PST_KNIGHT_EG, PST_BISHOP_EG,
     PST_ROOK_EG, PST_QUEEN_EG,  PST_KING_EG
 };
 
-/* Flip square for Black (mirror vertically) */
+/* PST tables above are written in VISUAL order (flat index 0 = a8,
+ * row-major from the top of the diagram down, i.e. the PeSTO layout).
+ *
+ * The engine squares are a1-first (sq 0 = a1).  The vertical flip between
+ * the two layouts is sq ^ 56.  Lookup convention (FIXED — PSTV2):
+ *   WHITE piece on sq  ->  table[sq ^ 56]   (sq ^ 56 = visual slot of sq)
+ *   BLACK piece on sq  ->  table[sq]        (colour-flip cancels the flip)
+ *
+ * Before the fix this was inverted (white read table[sq], black read
+ * table[sq ^ 56]), so EVERY piece was scored with the value of its
+ * vertically-mirrored square: an a2 pawn was worth the a7 entry
+ * (+98 MG / +178 EG), a rook on e2 was worth the e7 "rook on the 7th"
+ * entry, and a pawn one step from promotion was worth the rank-2 entry —
+ * the engine was structurally rewarded for never advancing pawns, and
+ * the lazy proxy was inflated by hundreds of cp in pawn-heavy endgames
+ * (self-play masked the bug because the inversion is colour-symmetric,
+ * so startpos-style positions eval to 0/0 either way). */
 static inline int pst_sq(Color c, Square sq) {
-    return (c == WHITE) ? (int)sq : ((int)sq ^ 56);
+    return (c == WHITE) ? ((int)sq ^ 56) : (int)sq;
 }
 
 /*
@@ -2266,7 +2285,9 @@ static void eval_space(const Board *b, Color us, const EvalContext *ctx,
  *
  *  Index 0 = bishop-pair proxy; 1=Pawn 2=Knight 3=Bishop 4=Rook 5=Queen.
  * ────────────────────────────────────────────── */
-static const int QuadOurs[6][6] = {
+/* NON-STATIC: read by simd.c's simd_init() to build the padded dual-row
+ * layout for the AVX2/AVX-512 material-imbalance kernel. */
+const int QuadOurs[6][6] = {
     {1438,   0,   0,   0,    0,   0},   /* bishop pair */
     {  40,  38,   0,   0,    0,   0},   /* pawn        */
     {  32, 255, -62,   0,    0,   0},   /* knight      */
@@ -2274,7 +2295,7 @@ static const int QuadOurs[6][6] = {
     { -26,  -2,  47, 105, -208,   0},   /* rook        */
     {-189,  24, 117, 133, -134,  -6},   /* queen       */
 };
-static const int QuadTheirs[6][6] = {
+const int QuadTheirs[6][6] = {
     {  0,   0,   0,   0,   0,   0},
     { 36,   0,   0,   0,   0,   0},
     {  9,  63,   0,   0,   0,   0},
@@ -2283,30 +2304,11 @@ static const int QuadTheirs[6][6] = {
     { 97, 100, -42, 137, 268,   0},
 };
 
+/* SIMD: the quadratic-polynomial body now lives in simd.c (three
+ * compile-time branches: AVX-512 / AVX2 / scalar-verbatim).  This
+ * wrapper preserves the original call site.  Bit-exact by contract. */
 static int material_imbalance(const Board *b) {
-    int pc[2][6] = {{0}};
-    for (int c = 0; c < 2; c++) {
-        pc[c][0] = (bb_popcount(b->pieces[c][BISHOP]) > 1) ? 1 : 0;
-        for (int pt = PAWN; pt <= QUEEN; pt++)
-            pc[c][pt + 1] = bb_popcount(b->pieces[c][pt]);
-    }
-
-    int bonus = 0;
-    for (int us = 0; us < 2; us++) {
-        int them = us ^ 1;
-        int sign = (us == WHITE) ? 1 : -1;
-        int b_us = 0;
-        for (int pt1 = 0; pt1 <= 5; pt1++) {
-            if (!pc[us][pt1]) continue;
-            int v = 0;
-            for (int pt2 = 0; pt2 <= pt1; pt2++)
-                v += QuadOurs[pt1][pt2]   * pc[us][pt2]
-                   + QuadTheirs[pt1][pt2] * pc[them][pt2];
-            b_us += pc[us][pt1] * v;
-        }
-        bonus += sign * b_us;
-    }
-    return bonus / 16;
+    return simd_material_imbalance(b);
 }
 
 /* ──────────────────────────────────────────────
@@ -2396,21 +2398,15 @@ static int initiative(const Board *b, int mg, int eg, int passed_count, int phas
 
 /* Compute material+PST for both sides, returning the tapered score.
  * Also populates *mg_out and *eg_out so the caller can reuse the
- * per-phase values without re-computing them. */
+ * per-phase values without re-computing them.
+ *
+ * SIMD: the accumulation loop itself now lives in simd.c
+ * (simd_pst_accum — AVX-512 / AVX2 / scalar branches, bit-exact by
+ * contract; see simd.h).  The mailbox-gather formulation replaced the
+ * original 12-bitboard serial walk. */
 static int lazy_score(const Board *b, int phase, int *mg_out, int *eg_out) {
     int mg = 0, eg = 0;
-    for (int c = 0; c < 2; c++) {
-        int sign = (c == WHITE) ? 1 : -1;
-        for (int pt = 0; pt < 6; pt++) {
-            Bitboard bb = b->pieces[c][pt];
-            while (bb) {
-                int sq  = bb_pop(&bb);
-                int psq = pst_sq((Color)c, (Square)sq);
-                mg += sign * (EW.material_mg[pt] + PST_MG[pt][psq]);
-                eg += sign * (EW.material_eg[pt] + PST_EG[pt][psq]);
-            }
-        }
-    }
+    simd_pst_accum(b, &mg, &eg);
     *mg_out = mg;
     *eg_out = eg;
     return taper(mg, eg, phase);

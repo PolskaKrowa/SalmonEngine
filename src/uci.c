@@ -3,6 +3,7 @@
 #include "movegen.h"
 #include "tt.h"
 #include "eval.h"
+#include "search.h"
 #include "book.h"
 #include <stdio.h>
 #include <string.h>
@@ -115,7 +116,15 @@ static void handle_position(Board *b, const char *line) {
     } else if (strncmp(p, "fen", 3) == 0) {
         p += 3;
         while (*p == ' ') p++;
-        board_from_fen(b, p);
+        /* ROBUST: a malformed FEN (bad rank width, bad char, wrong number
+         * of ranks) keeps the previous position instead of silently
+         * parsing a corrupted one (the old parser wrapped over-wide ranks
+         * into the next rank, planting phantom pieces). */
+        const char *fen_start = p;
+        if (!board_from_fen(b, p)) {
+            fprintf(stderr, "[uci] rejected malformed FEN: '%.*s'\n",
+                    (int)strcspn(fen_start, "\n"), fen_start);
+        }
         /* Skip past the FEN fields */
         int spaces = 0;
         while (*p && spaces < 6) {
@@ -346,6 +355,7 @@ void uci_loop(Board *b) {
             }
             tt_clear();
             eval_cache_clear();   /* OPT-EC: invalidate eval cache on new game */
+            search_reset_heuristics();  /* CORR-PERSIST: no cross-game leakage */
             board_start_pos(b);
         } else if (strncmp(line, "position", 8) == 0) {
             /* If a ponder search is running, stop it first (the GUI

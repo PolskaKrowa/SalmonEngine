@@ -72,6 +72,31 @@ extern int g_num_threads;
  */
 static const int COUNTER_HIST_MAX = 16384;  /* |score| clamp before store */
 
+/* ── Correction history (pawn / material) ──
+ *
+ * CORR: two small tables that learn a per-context correction to the
+ * static evaluation.  Indexed by the side to move and a hash of the
+ * pawn structure (pawn_key) or the count-based material signature
+ * (mat_key) — both maintained incrementally in board.h/board.c.
+ *
+ * Idea: the hand-written eval systematically mis-evaluates certain
+ * pawn structures and material configurations (e.g. it overrates an
+ * isolated-pawn penalty in closed positions).  Whenever a search
+ * fail-highs at such a node we know the *true* value exceeded the
+ * static eval by (score - raw_eval) — that observed error is folded
+ * into the table with an EMA, and subsequent nodes with the same
+ * signature get their static eval (used for NMP/RFP/futility/
+ * improving/stand-pat) corrected before the pruning decisions.
+ *
+ * Scale: entries are stored in 1/256-centipawn units (int16, clamped
+ * to ±8192 → ±32cp per table).  Two tables → at most ±64cp of total
+ * correction to the static eval.
+ *
+ * Size: 2 × 16384 entries × 2 tables × 2 bytes = 128 KB per thread.
+ * Cleared on `ucinewgame`, halved at the start of every `go`. */
+#define CORR_HIST_SIZE   16384   /* power of two — index is key & mask */
+#define CORR_MAX         8192    /* clamp on stored value: ±8192/256 = ±32 cp */
+
 /* ── Per-search state ── */
 typedef struct {
     SearchLimits *limits;
@@ -98,10 +123,26 @@ typedef struct {
     Move killers   [MAX_PLY][2];
     Move countermove[64][64];
 
+    /* CORR: correction-history tables [side][bucket]. */
+    int16_t corr_pawn[2][CORR_HIST_SIZE];
+    int16_t corr_mat [2][CORR_HIST_SIZE];
+
     /* Per-ply stacks */
     int  eval_stack[MAX_PLY];
     Move move_stack[MAX_PLY];
     int  piece_stack[MAX_PLY];  /* piece type of the mover at each ply */
+
+    /*
+     * SIMD scratch: butterfly-history values for the current node's move
+     * list, gathered in one pass by simd_hist_gather() before the
+     * score_move() loop.  Per-THREAD (not per-frame!) on purpose: the
+     * values are consumed by the scoring loop before any recursion
+     * happens (score_move is a leaf), so one buffer per SearchInfo
+     * serves every ply — keeping the ~2 KB OFF the recursive stack
+     * frames (256 × 2 KB would overflow; see the OPT-D note above on
+     * why per-frame move arrays must stay small).
+     */
+    int  hist_scratch[MAX_MOVES];
 } SearchInfo;
 
 /* ── Public API ── */
@@ -113,6 +154,12 @@ int  negamax     (Board *b, int depth, int alpha, int beta,
                   int ply, SearchInfo *si, Move excluded);
 int  quiesce     (Board *b, int alpha, int beta,
                   int ply, SearchInfo *si);
+
+/* CORR: zero every persistent heuristic table of every lazily-allocated
+ * search thread (history, continuation, countermove, correction,
+ * killers).  Called by the UCI layer on `ucinewgame` so data learned
+ * during a previous game never leaks into a new one. */
+void search_reset_heuristics(void);
 
 /* ── Pondering support ──
  *

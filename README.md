@@ -23,10 +23,16 @@ The goal is an engine that is **transparent by construction**: every positional 
 - **Transposition table** — 16-byte entries, 3-slot buckets, depth-preferred-with-generation replacement, mate-distance-adjusted scores, prefetch to hide L2/L3 latency.
 - **Pruning**: null-move pruning (adaptive R, improving-aware), reverse futility pruning, razoring, ProbCut, futility pruning, late move pruning, SEE-based quiet and capture pruning.
 - **Reductions & extensions**: late move reductions (product-of-logs table), singular extensions with multi-cut, check extensions, internal iterative reductions.
-- **Move ordering**: TT move first, then MVV-LVA + SEE-classified captures, killers, countermove, countermove history, butterfly history, two-ply continuation history, all combined via SF-calibrated `stat_bonus` / history-malus updates.
-- **Quiescence search** with stand-pat, delta pruning, and SEE pruning of losing captures.
+- **Move ordering**: TT move first, then MVV-LVA + SEE-classified captures, killers, countermove, countermove history, butterfly history, two-ply continuation history, all combined via SF-calibrated `stat_bonus` / history-malus updates (with `|bonus|` damping + clamps so malus updates converge instead of diverging).
+- **Correction history** (pawn structure × material signature) — learns a bounded, per-context correction to the static evaluation from search cutoffs; it feeds NMP/RFP/razoring/futility/improving and the quiescence stand-pat, so pruning decisions trust a *calibrated* eval.
+- **Persistent heuristic tables** — history/continuation/countermove/correction tables survive across moves within a game (aged by halving once per `go`, cleared on `ucinewgame`) instead of being rebuilt from zero at every move.
+- **Quiescence search** with stand-pat, delta pruning, SEE pruning of losing captures, and a TT probe for instant bound cutoffs.
+- **SEE-gated check extensions** — only material-sound checks (SEE ≥ 0) earn the extra ply, so hopeless sac-checks stop inflating the tree.
+- **SIMD search kernels** (`src/simd.c`) — the move-selection scan (`pick_move`) and the
+  butterfly-history move scoring run as compile-time AVX2 / AVX-512 branches
+  (bit-exact with scalar; see “SIMD branches” under Build options).
 - **Lazy SMP** multi-threading (1–64 threads), with per-thread SearchInfo and a shared TT.
-- **Time management** with separate soft (allotted) and hard (max) limits, checked every 2048 nodes.
+- **Time management** with separate soft (allotted) and hard (max) limits, checked every 2048 nodes, plus a stability-aware early stop that skips a next iteration when the score is settled and the soft budget is nearly spent.
 
 ### Evaluation
 A tapered (midgame/endgame) classical evaluation with:
@@ -92,13 +98,42 @@ The engine binary is `src/engine`.
 | `--enable-tuner` | also build the parameter tuner binary `src/tuna` |
 | `--enable-eval-debug` | compile in per-position evaluation breakdown |
 | `--enable-superopt` | run each source file through Souper + Minotaur (see below) |
+| `--enable-simd=avx512` | force the AVX-512 SIMD branch (`-mavx512f -mavx512dq -mavx512bw -mavx512vl`); binary requires an AVX-512 host |
+| `--enable-simd=avx2` | force the AVX2 SIMD branch (`-mavx2`); binary requires an AVX2 host |
+| `--enable-simd=scalar` | fully portable baseline (no ISA requirements) |
 
 Example:
 
 ```bash
 ./configure --enable-sanitize       # development build
 ./configure --enable-tuner          # also build the tuner
+./configure --enable-simd=avx512    # dedicated AVX-512 kernels
 ```
+
+#### SIMD branches (compile-time selection)
+
+The evaluate()/negamax() hot kernels ship as **compile-time AVX2 and
+AVX-512 branches** (`src/simd.c`, selected by the compiler's
+`__AVX512F__` / `__AVX2__` macros — same convention as the BMI2/PEXT
+selection in `bitboard.c`):
+
+* `simd_pst_accum` — the material+piece-square accumulation behind the
+  lazy-eval guard: mailbox scanned 16 squares per `vpgatherdd` against a
+  packed int16 flat table (one gather feeds both tapered phases).
+* `simd_pick_max` — the move-selection scan in `pick_move()`
+  (two-pass `vpmaxsd` + `vpcmpeqd`+`tzcnt` first-max, masked tails).
+* `simd_hist_gather` — butterfly-history lookup for a whole move list
+  (one `vpgatherdd` per 8/16 moves).
+
+Every branch is **bit-exact** with the scalar reference (integer
+re-association only — identical search trees, identical node counts,
+zero Elo risk; the gain is pure NPS).  `material_imbalance()` stays
+scalar in every build: both SIMD formulations measured ~1.5× *slower*
+than its 36-MAC L1-resident chain (numbers in `simd.c`).
+
+Default builds keep `-march=native`, so the branch is chosen for the
+build machine automatically; binaries that must run anywhere are built
+with `--enable-simd=scalar`.
 
 ### Superoptimisation (Souper + Minotaur)
 

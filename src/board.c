@@ -39,6 +39,12 @@ void board_init(void) {
 
     for (int i = 0; i < 8; i++)
         ZKEYS.ep[i] = xorshift64(&seed);
+
+    /* CORR: random keys for the count-based material signature. */
+    for (int c = 0; c < 2; c++)
+        for (int pt = 0; pt < 5; pt++)
+            for (int n = 0; n < 10; n++)
+                ZKEYS.mat_count[c][pt][n] = xorshift64(&seed);
 }
 
 /* ──────────────────────────────────────────────
@@ -76,7 +82,41 @@ void board_start_pos(Board *b) {
 /* ──────────────────────────────────────────────
  *  FEN parser
  * ────────────────────────────────────────────── */
+/* Validate the piece-placement field of a FEN before mutating the board.
+ *
+ * ROBUST: the old parser accepted malformed ranks silently and WORSE: a
+ * rank wider than 8 squares wrapped the overflow into the NEXT rank
+ * (file kept incrementing past 7), planting phantom pieces one rank
+ * below — e.g. "2P2KP1P" (9 squares) put a phantom pawn on a4.  A GUI
+ * normally sends well-formed FENs, but hand-typed / logged FENs are
+ * routinely off by one square, and a corrupted position poisons every
+ * subsequent decision.  Now: exactly 8 ranks, each summing to exactly
+ * 8 squares, only legal characters — otherwise the board is left
+ * untouched and the caller is told the FEN was rejected. */
+static bool fen_validate_placement(const char *fen) {
+    int rank = 7, file = 0;
+    const char *p = fen;
+    static const char *piece_chars = "PNBRQKpnbrqk";
+    while (*p && *p != ' ') {
+        char c = *p++;
+        if (c == '/') {
+            if (file != 8) return false;   /* rank must sum to exactly 8 */
+            if (rank == 0) return false;   /* more than 8 ranks */
+            rank--; file = 0;
+        }
+        else if (c >= '1' && c <= '8') { file += c - '0'; }
+        else {
+            if (!strchr(piece_chars, c)) return false;
+            file++;
+        }
+        if (file > 8) return false;       /* rank wider than 8 squares */
+    }
+    return rank == 0 && file == 8;        /* exactly 8 ranks, last one full */
+}
+
 bool board_from_fen(Board *b, const char *fen) {
+    if (!fen || !fen_validate_placement(fen)) return false;
+
     board_clear(b);
 
     /* Piece placement */
@@ -94,8 +134,6 @@ bool board_from_fen(Board *b, const char *fen) {
             Color col = (piece_idx >= 6) ? BLACK : WHITE;
             PieceType pt = (PieceType)(piece_idx % 6);
             Square sq = (Square)(rank * 8 + file);
-            /* put_piece hashes incrementally, but hash not started yet; 
-               we will compute it from scratch at the end */
             Bitboard s = SQUARE_BB[sq];
             b->pieces[col][pt] |= s;
             b->occ[col]        |= s;
@@ -143,6 +181,26 @@ bool board_from_fen(Board *b, const char *fen) {
     if (*p) b->fullmove = atoi(p);
 
     b->hash = compute_hash(b);
+
+    /* CORR: recompute the correction-history keys from scratch.  The
+     * incremental helpers in board.h maintain them during make/unmake,
+     * but the FEN parser places pieces directly (bypassing put_piece),
+     * so the initial values are derived here.  mat_key follows the same
+     * count-based invariant as put_piece/remove_piece (counts clamped
+     * to 9). */
+    b->pawn_key = 0;
+    b->mat_key  = 0;
+    for (int c = 0; c < 2; c++) {
+        Bitboard pb = b->pieces[c][PAWN];
+        while (pb) {
+            int sq = bb_pop(&pb);
+            b->pawn_key ^= ZKEYS.piece[c][PAWN][sq];
+        }
+        for (int pt = KNIGHT; pt <= QUEEN; pt++) {
+            int n = bb_popcount(b->pieces[c][pt]);
+            b->mat_key ^= ZKEYS.mat_count[c][pt][n > 9 ? 9 : n];
+        }
+    }
     return true;
 }
 

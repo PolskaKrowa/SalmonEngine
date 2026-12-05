@@ -13,6 +13,7 @@ engine_SOURCES = \
     movegen.c \
     numa_utils.c \
     search.c \
+    simd.c \
     tt.c \
     uci.c
 
@@ -233,6 +234,22 @@ search.minotaur.bc: search.souper.bc
         @echo "[superopt:3-minotaur] $< -> $@"
         $(SUPEROPT_WRAPPER) minotaur $(MINOTAUR_CMD) $< $@
 search.o: search.minotaur.bc
+        @echo "[superopt:4-codegen] $< -> $@"
+        $(LLC_BIN) $(LLC_FLAGS) $< -o $@.s
+        $(CC) -c $@.s -o $@
+        @rm -f $@.s
+
+# simd.c
+simd.bc: simd.c
+        @echo "[superopt:1-clang] $< -> $@"
+        $(CLANG_BIN) $(BC_CFLAGS) -c $< -o $@
+simd.souper.bc: simd.bc
+        @echo "[superopt:2-souper] $< -> $@"
+        $(SOUPER_CMD_ENV) $(SUPEROPT_WRAPPER) souper $(SOUPER_CMD) $< $@
+simd.minotaur.bc: simd.souper.bc
+        @echo "[superopt:3-minotaur] $< -> $@"
+        $(SUPEROPT_WRAPPER) minotaur $(MINOTAUR_CMD) $< $@
+simd.o: simd.minotaur.bc
         @echo "[superopt:4-codegen] $< -> $@"
         $(LLC_BIN) $(LLC_FLAGS) $< -o $@.s
         $(CC) -c $@.s -o $@

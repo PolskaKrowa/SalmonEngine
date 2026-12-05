@@ -33,6 +33,23 @@ typedef struct {
     int      fullmove;        /* full-move number      */
     uint64_t hash;            /* Zobrist key           */
 
+    /* CORR: incremental keys for correction-history indexing.
+     *
+     *   pawn_key — XOR of pawn piece keys (by square) over both sides.
+     *              Captures exactly "pawn structure", independent of
+     *              everything else (side, castling, ep, non-pawn men).
+     *   mat_key  — XOR of mat_count[c][pt][count] over all non-pawn,
+     *              non-king piece types — a count-based material
+     *              signature shared by positions with identical
+     *              material regardless of placement.
+     *
+     * Both are maintained incrementally by put_piece / remove_piece /
+     * move_piece (unmake restores them symmetrically because every
+     * XOR is applied again), and recomputed from scratch by
+     * board_from_fen.  make_null_move does not touch them. */
+    uint64_t pawn_key;
+    uint64_t mat_key;
+
     UndoInfo history[MAX_PLY];
     int      ply;             /* current search ply    */
     int      hist_idx;        /* history stack pointer */
@@ -45,7 +62,16 @@ typedef struct {
     uint64_t piece[2][6][64]; /* [color][type][square] */
     uint64_t black_to_move;
     uint64_t castle[16];      /* one key per rights combination */
-    uint64_t ep[8];           /* one key per ep file */
+    uint64_t ep[8];          /* one key per ep file */
+    /* CORR: keys for the correction-history tables (see search.c).
+     * mat_count[c][pt][n] is a random key for "color c has n pieces of
+     * type pt" (pt restricted to KNIGHT..QUEEN, i.e. non-pawn,
+     * non-king material).  XOR-ing these per piece count builds a
+     * count-based material signature — two positions with the same
+     * material (regardless of piece placement) share the same key, so
+     * the material correction history pools its learning across all
+     * such positions. */
+    uint64_t mat_count[2][5][10];  /* [color][pt 1..4][count 0..9] */
 } ZobristKeys;
 
 extern ZobristKeys ZKEYS;
@@ -63,7 +89,22 @@ static inline void hash_piece(Board *b, Color c, PieceType pt, Square sq) {
     b->hash ^= ZKEYS.piece[c][pt][sq];
 }
 
-/* Place / remove pieces — keep bitboards and mailbox in sync */
+/* Place / remove pieces — keep bitboards and mailbox in sync.
+ *
+ * CORR: the same helpers now also maintain pawn_key / mat_key for the
+ * correction histories.  For non-pawn, non-king pieces the mat_key uses
+ * the popcount of the piece bitboard AFTER the update: XORing the
+ * "new count" key while canceling the "old count" key keeps the
+ * invariant  mat_key == XOR_{c,pt} mat_count[c][pt][cnt(c,pt)].
+ * move_piece never changes piece counts, so only pawn_key (from/to
+ * squares) is updated there.  Two extra XORs per piece op — measured
+ * noise in the make/unmake hot path. */
+/* CORR: clamp material-count index — with 8 promotions a side can
+ * field up to 10 knights; counts above 9 collapse into slot 9 so
+ * put/remove stay symmetric (both use the same clamped index and the
+ * XORs cancel). */
+static inline int mc_idx(int n) { return n > 9 ? 9 : n; }
+
 static inline void put_piece(Board *b, Color c, PieceType pt, Square sq) {
     Bitboard s = sq_bb(sq);
     b->pieces[c][pt]  |= s;
@@ -71,6 +112,13 @@ static inline void put_piece(Board *b, Color c, PieceType pt, Square sq) {
     b->occ[2]         |= s;
     b->mailbox[sq]     = make_piece(c, pt);
     hash_piece(b, c, pt, sq);
+    if (pt == PAWN) {
+        b->pawn_key ^= ZKEYS.piece[c][PAWN][sq];
+    } else if (pt != KING) {
+        int n = bb_popcount(b->pieces[c][pt]);   /* includes new piece */
+        b->mat_key ^= ZKEYS.mat_count[c][pt][mc_idx(n - 1)];  /* cancel old */
+        b->mat_key ^= ZKEYS.mat_count[c][pt][mc_idx(n)];      /* add new */
+    }
 }
 
 static inline void remove_piece(Board *b, Color c, PieceType pt, Square sq) {
@@ -80,6 +128,13 @@ static inline void remove_piece(Board *b, Color c, PieceType pt, Square sq) {
     b->occ[2]         &= ~s;
     b->mailbox[sq]     = NO_PIECE;
     hash_piece(b, c, pt, sq);
+    if (pt == PAWN) {
+        b->pawn_key ^= ZKEYS.piece[c][PAWN][sq];
+    } else if (pt != KING) {
+        int n = bb_popcount(b->pieces[c][pt]);   /* after removal */
+        b->mat_key ^= ZKEYS.mat_count[c][pt][mc_idx(n + 1)];  /* cancel old */
+        b->mat_key ^= ZKEYS.mat_count[c][pt][mc_idx(n)];      /* add new */
+    }
 }
 
 static inline void move_piece(Board *b, Color c, PieceType pt, Square from, Square to) {
@@ -91,6 +146,9 @@ static inline void move_piece(Board *b, Color c, PieceType pt, Square from, Squa
     b->mailbox[to]     = make_piece(c, pt);
     hash_piece(b, c, pt, from);
     hash_piece(b, c, pt, to);
+    if (pt == PAWN)
+        b->pawn_key ^= ZKEYS.piece[c][PAWN][from] ^ ZKEYS.piece[c][PAWN][to];
+    /* counts unchanged for a same-type move: mat_key untouched */
 }
 
 /* Make / unmake */

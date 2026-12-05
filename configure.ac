@@ -31,6 +31,63 @@ AX_CHECK_COMPILE_FLAG([-march=native],
      MARCH_NATIVE=""])
 AC_SUBST([MARCH_NATIVE])
 
+# ── SIMD ISA selection (compile-time branches for the evaluate()/negamax()
+#    hot kernels — see include/simd.h) ─────────────────────────────────
+#
+#    --enable-simd=avx512 : dedicated AVX-512 branch (-mavx512f -mavx512dq
+#                           -mavx512bw -mavx512vl); binary requires an
+#                           AVX-512 host.
+#    --enable-simd=avx2   : dedicated AVX2 branch (-mavx2); binary requires
+#                           an AVX2 host.
+#    --enable-simd=scalar : portable baseline, no ISA requirements.
+#    (default)            : keep -march=native; the compiler's predefined
+#                           __AVX512F__ / __AVX2__ macros select the branch
+#                           for the build machine (same convention as the
+#                           BMI2/PEXT selection in bitboard.c).
+AC_ARG_ENABLE([simd],
+    [AS_HELP_STRING([--enable-simd=MODE],
+        [compile-time SIMD branch for the search/eval kernels: avx512, avx2, or scalar (portable). Default: derive from -march=native])],
+    [simd_mode=$enableval], [simd_mode=default])
+
+SIMD_CFLAGS=""
+case "x$simd_mode" in
+    xavx512)
+        AX_CHECK_COMPILE_FLAG([-mavx512f], [],
+            [AC_MSG_ERROR([compiler does not support -mavx512f (GCC 9+/Clang 9+ needed for --enable-simd=avx512)])])
+        SIMD_CFLAGS="-mavx512f -mavx512dq -mavx512bw -mavx512vl"
+        ;;
+    xavx2)
+        AX_CHECK_COMPILE_FLAG([-mavx2], [],
+            [AC_MSG_ERROR([compiler does not support -mavx2 (GCC 9+/Clang 9+ needed for --enable-simd=avx2)])])
+        SIMD_CFLAGS="-mavx2"
+        ;;
+    xscalar)
+        SIMD_CFLAGS="-DSALMON_SIMD_OVERRIDE_SCALAR"
+        ;;
+    xdefault|xauto|xyes)
+        ;;
+    *)
+        AC_MSG_ERROR([invalid --enable-simd value '$simd_mode' (use avx512, avx2, or scalar)])
+        ;;
+esac
+
+# In explicit SIMD modes, drop -march=native so the ISA baseline is
+# deterministic (avx2 builds must only require AVX2, avx512 only AVX-512);
+# keep -mtune=native so scheduling still favours the build host.  Scalar
+# mode drops both: a fully portable binary.
+case "x$simd_mode" in
+    xavx512|xavx2)
+        AX_CHECK_COMPILE_FLAG([-mtune=native],
+            [SIMD_CFLAGS="$SIMD_CFLAGS -mtune=native"], [])
+        MARCH_NATIVE=""
+        ;;
+    xscalar)
+        MARCH_NATIVE=""
+        ;;
+    *)
+        ;;
+esac
+
 # Check for __builtin_popcountll (needed by bitboard code)
 AC_MSG_CHECKING([for __builtin_popcountll])
 AC_LINK_IFELSE(
@@ -237,6 +294,16 @@ else
     CFLAGS="$CFLAGS -O3 $MARCH_NATIVE -DNDEBUG -fomit-frame-pointer -flto"
     LDFLAGS="$LDFLAGS -flto"
     AC_MSG_NOTICE([Release build enabled])
+fi
+
+# SIMD ISA flags (compile-time branch selection for the search/eval
+# kernels; see include/simd.h).  Appended after the mode flags so an
+# explicit --enable-simd always wins over -march=native leftovers.
+CFLAGS="$CFLAGS $SIMD_CFLAGS"
+if test "x$simd_mode" != "xdefault"; then
+    AC_MSG_NOTICE([SIMD kernels: $simd_mode ($SIMD_CFLAGS)])
+else
+    AC_MSG_NOTICE([SIMD kernels: auto (compile-time macros from $MARCH_NATIVE)])
 fi
 
 if test "x$enable_eval_debug" = "xyes"; then

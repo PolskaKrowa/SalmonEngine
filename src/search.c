@@ -38,6 +38,7 @@
 #include "search.h"
 #include "movegen.h"
 #include "eval.h"
+#include "simd.h"
 #include "book.h"
 #include "numa_utils.h"
 #include <string.h>
@@ -452,7 +453,7 @@ static inline bool see_ge(const Board *b, Move m, int threshold) {
  */
 static int score_move(const Board *b, Move m, Move tt_move,
                       const Move *killers, Move countermove,
-                      int hist[64][64],
+                      int hist_val,
                       const int16_t cont_hist_p1[CONT_HIST_PIECES][64],
                       const int16_t cont_hist_p2[CONT_HIST_PIECES][64],
                       const int16_t counter_hist[CONT_HIST_PIECES][64][CONT_HIST_PIECES][64],
@@ -481,7 +482,10 @@ static int score_move(const Board *b, Move m, Move tt_move,
     if (m == killers[1])  return SCORE_KILLER2;
     if (m == countermove) return SCORE_COUNTER;
 
-    int h = hist[MOVE_FROM(m)][MOVE_TO(m)];
+    /* hist_val = butterfly history[side][from][to], pre-gathered for the
+     * whole move list by simd_hist_gather() before this loop (8/16 moves
+     * per vpgatherdd in SIMD builds; plain loads otherwise). */
+    int h = hist_val;
 
     int cur_pt = (int)piece_type(b->mailbox[MOVE_FROM(m)]);
     if (cur_pt < 0 || cur_pt >= CONT_HIST_PIECES) cur_pt = PAWN;
@@ -512,24 +516,117 @@ static int score_move(const Board *b, Move m, Move tt_move,
     return SCORE_QUIET_BASE + h;
 }
 
-/* Partial insertion sort: bring the best move to position [idx] */
+/* Partial insertion sort: bring the best move to position [idx].
+ *
+ * SIMD: the "find first max" scan is now simd_pick_max (AVX-512 / AVX2 /
+ * scalar branches — 16/8 ints per step, masked tails).  The scan runs once
+ * per move played, so the move loop is O(n²) in this scan — the vectorised
+ * version divides that constant by the SIMD width.  Bit-exact tie-break:
+ * the earliest of equal maxima still wins. */
 static Move pick_move(Move *moves, int *scores, int count, int idx) {
-    int best = idx;
-    for (int i = idx + 1; i < count; i++)
-        if (scores[i] > scores[best]) best = i;
+    int best = simd_pick_max(scores, idx, count);
     Move tm = moves[idx]; moves[idx] = moves[best]; moves[best] = tm;
     int  ts = scores[idx]; scores[idx] = scores[best]; scores[best] = ts;
     return moves[idx];
 }
 
-/* ──────────────────────────────────────────────
- *  History gravity (age / decay the history table)
- * ────────────────────────────────────────────── */
-static void decay_history(SearchInfo *si) {
+/* ── History update helpers (CORR-FIX) ──
+ *
+ * The old inline updates used
+ *      *h += bonus - (*h) * bonus / LIMIT;
+ * WITHOUT abs() on the damping term.  For a negative bonus (history
+ * malus) the damping sign flips and the iteration DIVERGES: a very
+ * negative entry keeps receiving the full malus plus an amplified
+ * push in the same direction, so a single bad quiet move could drive
+ * its entry far past the intended ±LIMIT window (bounded only by the
+ * eventual int/int16 overflow).  These helpers use |bonus| in the
+ * damping term and clamp the result to ±limit — the entry now makes
+ * a damped approach to a bounded equilibrium from either side.
+ */
+static inline void hist_upd(int *h, int bonus, int limit) {
+    *h += bonus - (*h) * (bonus < 0 ? -bonus : bonus) / limit;
+    if (*h >  limit) *h =  limit;
+    else if (*h < -limit) *h = -limit;
+}
+
+static inline void hist_upd16(int16_t *h, int bonus, int limit) {
+    int v = *h + bonus - ((int)*h) * (bonus < 0 ? -bonus : bonus) / limit;
+    if (v >  limit) v =  limit;
+    else if (v < -limit) v = -limit;
+    *h = (int16_t)v;
+}
+
+/* ── Correction history (CORR) ──
+ *
+ * corr_apply — the learned correction for the current position, in
+ * centipawns:  (corr_pawn + corr_mat) / 256, each table clamped to
+ * ±8192 (±32 cp).  Applied to the raw static evaluation before it
+ * feeds NMP / RFP / razoring / futility / improving / stand-pat.
+ *
+ * corr_update — called on beta cutoffs: the search proved the true
+ * value is ≥ score, so (score - raw_eval) is a lower bound on how
+ * badly the eval underestimated this (pawn-structure × material)
+ * context.  Clamped to ±128 cp and folded in with an EMA (1/16),
+ * bounded by ±8192 stored units.
+ */
+static inline int corr_apply(const SearchInfo *si, const Board *b) {
+    int side = b->side;
+    int cp = si->corr_pawn[side][(unsigned)(b->pawn_key & (CORR_HIST_SIZE - 1))];
+    int cm = si->corr_mat [side][(unsigned)(b->mat_key  & (CORR_HIST_SIZE - 1))];
+    return (cp + cm) / 256;
+}
+
+static void corr_update(SearchInfo *si, const Board *b, int score, int raw_eval) {
+    int err = score - raw_eval;
+    if (err >  128) err =  128;
+    else if (err < -128) err = -128;
+
+    int bonus = err * 256;   /* stored units (1/256 cp) */
+
+    int16_t *ep = &si->corr_pawn[b->side]
+        [(unsigned)(b->pawn_key & (CORR_HIST_SIZE - 1))];
+    int16_t *em = &si->corr_mat [b->side]
+        [(unsigned)(b->mat_key  & (CORR_HIST_SIZE - 1))];
+
+    int v = *ep + (bonus - *ep) / 16;
+    if (v >  CORR_MAX) v =  CORR_MAX;
+    else if (v < -CORR_MAX) v = -CORR_MAX;
+    *ep = (int16_t)v;
+
+    v = *em + (bonus - *em) / 16;
+    if (v >  CORR_MAX) v =  CORR_MAX;
+    else if (v < -CORR_MAX) v = -CORR_MAX;
+    *em = (int16_t)v;
+}
+
+/* ── History aging (CORR-PERSIST) ──
+ *
+ * Halve every heuristic table once per `go` command (NOT once per
+ * depth iteration — see search_thread).  Aged data from the previous
+ * move stays useful (recurring structures/orders repeat within a
+ * game) while recent cutoffs keep the dominant weight.
+ */
+static void decay_heuristics(SearchInfo *si) {
     for (int c = 0; c < 2; c++)
         for (int f = 0; f < 64; f++)
             for (int t = 0; t < 64; t++)
                 si->history[c][f][t] /= 2;
+    for (int p = 0; p < CONT_HIST_PIECES; p++)
+        for (int t = 0; t < 64; t++) {
+            si->cont_hist_p1[p][t] /= 2;
+            si->cont_hist_p2[p][t] /= 2;
+        }
+    for (int a = 0; a < CONT_HIST_PIECES; a++)
+        for (int at = 0; at < 64; at++)
+            for (int b2 = 0; b2 < CONT_HIST_PIECES; b2++)
+                for (int bt = 0; bt < 64; bt++)
+                    si->counter_hist[a][at][b2][bt] /= 2;
+    for (int s = 0; s < 2; s++) {
+        for (int i = 0; i < CORR_HIST_SIZE; i++) {
+            si->corr_pawn[s][i] /= 2;
+            si->corr_mat [s][i] /= 2;
+        }
+    }
 }
 
 /* ──────────────────────────────────────────────
@@ -573,6 +670,25 @@ int quiesce(Board *b, int alpha, int beta, int ply, SearchInfo *si) {
 
     bool in_chk = in_check(b);
 
+    /* CORR-TT: probe the transposition table before any expensive work.
+     *
+     * Quiescence positions reached through different move orders (or
+     * via different captures in sibling branches) hit the same TT
+     * entries the main search already stored.  A usable bound lets us
+     * return immediately — skipping stand-pat eval, pin computation,
+     * move generation, scoring (SEE per capture) and the recursion.
+     *
+     * Main-search entries always carry depth ≥ 1, which is ≥ any
+     * depth a quiescence node can claim, so any bound is usable.
+     * Mate scores are adjusted for the current ply via value_from_tt. */
+    TTEntry qte;
+    if (tt_probe(b->hash, &qte)) {
+        int qs = value_from_tt(qte.score, ply);
+        if (qte.flag == TT_EXACT)         return qs;
+        if (qte.flag == TT_LOWER && qs >= beta)  return qs;
+        if (qte.flag == TT_UPPER && qs <= alpha) return qs;
+    }
+
     /* OPT-PIN: compute pinned/checkers/ksq once per quiesce node for
      * is_legal_fast().  Quiesce is called millions of times — the
      * make/unmake avoidance here is just as valuable as in negamax. */
@@ -582,10 +698,15 @@ int quiesce(Board *b, int alpha, int beta, int ply, SearchInfo *si) {
 
     /* OPT-A: skip the expensive full evaluate() when in check — the
      * stand-pat value is unused in the in-check path (only the !in_chk
-     * branch reads it). Saves a full eval call per check node. */
+     * branch reads it). Saves a full eval call per check node.
+     *
+     * CORR: the stand-pat gets the correction-history adjustment so
+     * the quiescence margins (delta pruning, stand-pat cutoffs) agree
+     * with the corrected static eval used by the main search's
+     * pruning decisions. */
     int stand_pat;
     if (!in_chk) {
-        stand_pat = evaluate(b);
+        stand_pat = evaluate(b) + corr_apply(si, b);
         if (stand_pat >= beta) return beta;
         if (stand_pat > alpha) alpha = stand_pat;
     } else {
@@ -625,9 +746,17 @@ int quiesce(Board *b, int alpha, int beta, int ply, SearchInfo *si) {
         prev_piece_types[0] = si->piece_stack[ply - 1];
         n_prev = 1;
     }
+
+    /* SIMD: butterfly-history values for the WHOLE move list in one
+     * gathered pass (vpgatherdd, 8/16 moves per step) instead of one
+     * random load per move inside score_move().  si->hist_scratch is a
+     * per-THREAD buffer — NOT a local — so the recursive quiesce frame
+     * stays small (256 × 2 KB of locals would overflow the stack). */
+    simd_hist_gather(ml.moves, ml.count, (const int *)hist_side, si->hist_scratch);
+
     for (int i = 0; i < ml.count; i++)
         scores[i] = score_move(b, ml.moves[i], NULL_MOVE,
-                                killers_ply, cm, hist_side,
+                                killers_ply, cm, si->hist_scratch[i],
                                 si->cont_hist_p1, si->cont_hist_p2,
                                 si->counter_hist,
                                 prev_moves, prev_piece_types, n_prev);
@@ -805,6 +934,8 @@ int negamax(Board *b, int depth, int alpha, int beta, int ply, SearchInfo *si,
 
     /* ── Static evaluation ── */
     int static_eval;
+    int raw_eval = 0;      /* CORR: un-corrected eval, for corr_update */
+    bool have_raw = false; /* CORR: true when evaluate() actually ran */
     if (__builtin_expect(!in_chk, 1)) {
         /* OPT-TT-EVAL: when the TT entry has a usable score, use it
          * directly as static_eval and skip the full evaluate() call.
@@ -839,8 +970,16 @@ int negamax(Board *b, int depth, int alpha, int beta, int ply, SearchInfo *si,
         } else {
             /* No TT hit, or only a bound (TT_LOWER/TT_UPPER).  Compute
              * the full eval (cheap thanks to OPT-EC eval cache), then
-             * refine using the TT bound as before. */
-            static_eval = evaluate(b);
+             * refine using the TT bound as before.
+             *
+             * CORR: the raw eval is first shifted by the learned
+             * correction-history value for this pawn structure ×
+             * material signature.  The corrected estimate feeds NMP,
+             * RFP, razoring, futility and the improving heuristic —
+             * every decision that trusts the static eval. */
+            raw_eval  = evaluate(b);
+            have_raw  = true;
+            static_eval = raw_eval + corr_apply(si, b);
 
             if (use_tt_for_eval) {
                 if (tte.flag == TT_LOWER && tt_eval_score > static_eval)
@@ -955,9 +1094,21 @@ int negamax(Board *b, int depth, int alpha, int beta, int ply, SearchInfo *si,
         MoveList pc_ml;
         gen_captures(b, &pc_ml);
 
+        /* CORR-EFF: the old code ran a full see() on EVERY capture at
+         * every ProbCut-eligible node just to sort them.  MVV-LVA gives
+         * an equally good ordering for the two moves we actually try,
+         * and the threshold test is done per-tried-move with see_ge()
+         * — the single-threshold SEE variant whose fast path skips the
+         * whole swap loop when no recapture exists. */
         int pc_scores[MAX_MOVES];
-        for (int i = 0; i < pc_ml.count; i++)
-            pc_scores[i] = see(b, pc_ml.moves[i]);
+        for (int i = 0; i < pc_ml.count; i++) {
+            Move pcm = pc_ml.moves[i];
+            int attacker = (int)piece_type(b->mailbox[MOVE_FROM(pcm)]);
+            int victim   = (MOVE_TYPE(pcm) == MT_EP)
+                         ? (int)PAWN
+                         : (int)piece_type(b->mailbox[MOVE_TO(pcm)]);
+            pc_scores[i] = MVV_LVA[attacker][victim];
+        }
 
         int pc_count = 0;
         for (int i = 0; i < pc_ml.count && pc_count < 2; i++) {
@@ -965,9 +1116,10 @@ int negamax(Board *b, int depth, int alpha, int beta, int ply, SearchInfo *si,
 
             /* OPT-PIN: pin-aware legality (no make/unmake). */
             if (!is_legal_fast(b, pcm, pinned_bb, checkers_bb, ksq_pinned)) continue;
-            /* OPT-G: pc_scores[i] already holds see(b, pcm) from the
-             * pre-sort loop above — no need to recompute. */
-            if (pc_scores[i] < raised_beta - static_eval) continue;
+
+            /* CORR-EFF: threshold test via see_ge — avoids the full
+             * exchange evaluation for the common no-recapture case. */
+            if (!see_ge(b, pcm, raised_beta - static_eval)) continue;
 
             si->move_stack[ply] = pcm;
             si->piece_stack[ply] = (int)piece_type(b->mailbox[MOVE_FROM(pcm)]);
@@ -1022,9 +1174,14 @@ int negamax(Board *b, int depth, int alpha, int beta, int ply, SearchInfo *si,
         }
     }
 
+    /* SIMD: butterfly-history values for the WHOLE move list in one
+     * gathered pass (see the quiescence counterpart above; uses the
+     * per-thread si->hist_scratch to keep frames small). */
+    simd_hist_gather(ml.moves, ml.count, (const int *)hist_side, si->hist_scratch);
+
     for (int i = 0; i < ml.count; i++)
         scores[i] = score_move(b, ml.moves[i], tt_move,
-                                killers_ply, cm, hist_side,
+                                killers_ply, cm, si->hist_scratch[i],
                                 si->cont_hist_p1, si->cont_hist_p2,
                                 si->counter_hist,
                                 prev_moves, prev_piece_types, n_prev);
@@ -1276,12 +1433,21 @@ int negamax(Board *b, int depth, int alpha, int beta, int ply, SearchInfo *si,
         si->piece_stack[ply] = cur_pt;  /* save piece type for cont/counter hist */
         tt_prefetch(board_key_after(b, m));   /* speculative, early */
         bool gives_check = move_gives_check(b, m);
+
+        /* CORR-EFF (check-extension gating): the old code extended EVERY
+         * checking move, including hopeless sacrifices whose exchange
+         * is already lost — those get refuted one ply later anyway, so
+         * extending them multiplies the tree for no information.
+         * Now only checks that are material-sound (SEE ≥ 0) or quiet
+         * (SEE = 0 by definition) earn the extra ply.  Computed BEFORE
+         * make_move because see_ge reads the pre-move board. */
+        bool check_ext = extension == 0 && gives_check && see_ge(b, m, 0);
+
         make_move(b, m);
 
         int score;
         int new_depth = depth - 1 + extension;
-
-        if (gives_check && extension == 0) new_depth++;
+        if (check_ext) new_depth++;
 
         /* ── Late Move Reductions (LMR) ── */
         bool do_lmr = legal_count > 3
@@ -1382,10 +1548,11 @@ int negamax(Board *b, int depth, int alpha, int beta, int ply, SearchInfo *si,
                             [MOVE_TO  (si->move_stack[ply - 1])] = m;
                     }
 
-                    /* History bonus (positive) for the cutoff move. */
+                    /* History bonus (positive) for the cutoff move.
+                     * CORR-FIX: via hist_upd — |bonus| damping + clamp. */
                     int bonus = stat_bonus(depth);
-                    int *h = &si->history[b->side][MOVE_FROM(m)][MOVE_TO(m)];
-                    *h += bonus - (*h) * bonus / 16384;
+                    hist_upd(&si->history[b->side][MOVE_FROM(m)][MOVE_TO(m)],
+                             bonus, 16384);
 
                     /*
                      * History malus (negative bonus) for every other
@@ -1394,19 +1561,17 @@ int negamax(Board *b, int depth, int alpha, int beta, int ply, SearchInfo *si,
                      * at recurring cut-nodes by demoting moves that
                      * have repeatedly failed to cut off.
                      *
-                     * The malus is applied to:
-                     *   - butterfly history [side][from][to]
-                     *   - countermove history [prev_pt][prev_to][qm_pt][qm_to]
-                     *     (when a prev move exists) — same dual as the
-                     *     positive bonus below.
+                     * CORR-FIX: the old update diverged for negative
+                     * bonuses (no abs() on the damping term); now uses
+                     * hist_upd / hist_upd16 with clamps.
                      */
                     int malus = stat_hat_penalty(depth);
                     for (int j = 0; j < n_quiets_tried; j++) {
                         Move qm = quiets_tried[j];
                         if (qm == m) continue;   /* don't malus the cutoff */
-                        int *qh = &si->history[b->side]
-                                            [MOVE_FROM(qm)][MOVE_TO(qm)];
-                        *qh += malus - (*qh) * malus / 16384;
+                        hist_upd(&si->history[b->side]
+                                          [MOVE_FROM(qm)][MOVE_TO(qm)],
+                                 malus, 16384);
 
                         /* counter_hist malus */
                         if (prev_move_exists) {
@@ -1415,10 +1580,9 @@ int negamax(Board *b, int depth, int alpha, int beta, int ply, SearchInfo *si,
                             int qm_pt   = quiet_pts[j];
                             if (prev_pt >= 0 && prev_pt < CONT_HIST_PIECES
                              && qm_pt   >= 0 && qm_pt   < CONT_HIST_PIECES) {
-                                int16_t *chm = &si->counter_hist
-                                    [prev_pt][prev_to][qm_pt][MOVE_TO(qm)];
-                                *chm += (int16_t)(malus
-                                    - (*chm) * malus / 16384);
+                                hist_upd16(&si->counter_hist
+                                    [prev_pt][prev_to][qm_pt][MOVE_TO(qm)],
+                                    malus, 8192);
                             }
                         }
                     }
@@ -1431,38 +1595,51 @@ int negamax(Board *b, int depth, int alpha, int beta, int ply, SearchInfo *si,
                      * ply-2 cont_hist: bonus for (cur_pt, prev_prev_to)
                      * counter_hist:    bonus for (prev_pt, prev_to, cur_pt, cur_to)
                      *
+                     * CORR-FIX: hist_upd16 with clamp (int16 tables).
                      * Use the pre-computed cur_pt — avoids the
                      * post-unmake mailbox bug.
                      */
                     if (prev_move_exists) {
                         int prev_to = MOVE_TO(si->move_stack[ply - 1]);
                         int prev_pt = si->piece_stack[ply - 1];
-                        int16_t *ch = &si->cont_hist_p1[cur_pt][prev_to];
-                        *ch += (int16_t)(bonus - (*ch) * bonus / 16384);
+                        hist_upd16(&si->cont_hist_p1[cur_pt][prev_to],
+                                   bonus, 8192);
 
                         /* counter_hist bonus */
                         if (prev_pt >= 0 && prev_pt < CONT_HIST_PIECES) {
-                            int16_t *chp = &si->counter_hist
-                                [prev_pt][prev_to][cur_pt][cur_to];
-                            *chp += (int16_t)(bonus
-                                - (*chp) * bonus / 16384);
+                            hist_upd16(&si->counter_hist
+                                [prev_pt][prev_to][cur_pt][cur_to],
+                                bonus, 8192);
                         }
                     }
                     if (n_prev >= 2 && prev_moves[1] != NULL_MOVE) {
                         int pp_to = MOVE_TO(prev_moves[1]);
                         int pp_pt = prev_piece_types[1];
-                        int16_t *ch = &si->cont_hist_p2[cur_pt][pp_to];
-                        *ch += (int16_t)(bonus - (*ch) * bonus / 16384);
+                        hist_upd16(&si->cont_hist_p2[cur_pt][pp_to],
+                                   bonus, 8192);
 
                         /* ply-2 counter_hist bonus (now reliable). */
                         if (pp_pt >= 0 && pp_pt < CONT_HIST_PIECES) {
-                            int16_t *chp2 = &si->counter_hist
-                                [pp_pt][pp_to][cur_pt][cur_to];
-                            *chp2 += (int16_t)(bonus
-                                - (*chp2) * bonus / 16384);
+                            hist_upd16(&si->counter_hist
+                                [pp_pt][pp_to][cur_pt][cur_to],
+                                bonus, 8192);
                         }
                     }
                 }
+
+                /*
+                 * CORR: correction-history update — the search proved
+                 * the true value of this position is ≥ score, so the
+                 * eval underestimated by (score - raw_eval) for this
+                 * pawn structure × material context.  Skipped when the
+                 * static eval came from a TT-exact entry (raw eval
+                 * unknown), on singular-verification searches (their
+                 * bounds don't describe this position) and around mate
+                 * scores (distance noise, not eval error).
+                 */
+                if (have_raw && excluded == NULL_MOVE
+                    && abs(score) < MATE_SCORE - MAX_PLY)
+                    corr_update(si, b, score, raw_eval);
 
                 /* Don't store to TT when searching with an excluded move —
                  * the score is only valid for the excluded sub-position. */
@@ -1531,6 +1708,9 @@ static void *search_thread(void *arg) {
     SearchLimits *lim = sta->limits;
     SearchInfo *si = &sta->si;
 
+    /* CORR-PERSIST: age this thread's persistent heuristic tables once
+     * per go — see g_targs / get_thread_arg below. */
+    decay_heuristics(si);
     /* OPT-SMP-3: NUMA-aware thread pinning + TT first-touch.
      *
      * On multi-socket systems, pin each thread to a NUMA node so the
@@ -1584,10 +1764,17 @@ static void *search_thread(void *arg) {
      * Note: for single-threaded (thread_id == 0), start_depth = 1 —
      * identical to the old behavior, so no regression in 1-thread mode. */
     int start_depth = 1 + (sta->thread_id % 2);
+    int prev_iter_score = -INF;   /* CORR-TM: score of previous iteration */
     for (int depth = start_depth; depth <= max_depth; depth++) {
         si->seldepth = 0;
         si->nodes    = 0;
-        if (depth > 1) decay_history(si);
+        /* CORR-PERSIST: history is no longer halved per depth
+         * iteration.  That wiped the ordering signal every ~1.4
+         * iterations, so at depth N the move ordering only benefited
+         * from the last two iterations' cutoffs.  Aging now happens
+         * once per `go` command (see search()) and the tables keep
+         * accumulating knowledge across the whole search — and, via
+         * the persistent thread args, across moves of the same game. */
 
         int score;
 
@@ -1647,6 +1834,7 @@ static void *search_thread(void *arg) {
         }
 
         if (lim->stop) break;
+        prev_iter_score = prev_score;
         prev_score = score;
         completed_depth = depth;
 
@@ -1692,6 +1880,24 @@ static void *search_thread(void *arg) {
         if (si->allotted_ms > 0) {
             long elapsed = now_ms() - si->start_time_ms;
             if (elapsed >= si->allotted_ms) break;
+
+            /* CORR-TM: stability-aware early stop.
+             *
+             * The last completed iteration typically took ~1.5–2.5×
+             * the one before it; an iteration started late in the soft
+             * budget almost never finishes before the hard limit, so
+             * its nodes are largely wasted and the move from the last
+             * COMPLETED iteration is what gets played anyway.  When
+             * the score has not moved between the last two iterations
+             * (stable position) and we're past ~70% of the soft budget,
+             * don't start another iteration — bank the time for the
+             * next move instead.  Unstable scores / mates keep
+             * searching to the full soft budget. */
+            if (depth >= 8
+                && score == prev_iter_score
+                && abs(score) < MATE_SCORE - MAX_PLY
+                && elapsed >= si->allotted_ms * 70 / 100)
+                break;
         }
     }
 
@@ -1701,6 +1907,59 @@ thread_done:
     sta->result->depth     = completed_depth;
     sta->result->finished  = true;
     return NULL;
+}
+
+/* CORR-PERSIST: persistent per-thread search state.
+ *
+ * The old code calloc'd a fresh SearchThreadArg (≈340 KB, including
+ * all heuristic tables) at every `go` command and freed it afterwards
+ * — every learned butterfly-history, continuation-history,
+ * countermove-history and killer entry was THROWN AWAY between moves
+ * of the same game.  Move N+1 started from zero ordering knowledge,
+ * even though the positions are highly correlated and the tables are
+ * exactly the kind of state that transfers.
+ *
+ * The args are now allocated lazily, kept for the process lifetime,
+ * and only the volatile per-search fields are reset here.  Aging:
+ *   • decay_heuristics() halves every table once per `go` — recent
+ *     evidence dominates, old evidence fades gently;
+ *   • search_reset_heuristics() zeroes everything on `ucinewgame`
+ *     so nothing leaks across games.
+ *
+ * Stale move_stack / piece_stack / eval_stack entries are never read:
+ * ply-0 never looks at ply-1, and every ply k ≥ 1 is written by this
+ * search before ply k+2's improving check reads it. */
+static SearchThreadArg *g_targs[64] = {0};
+
+static SearchThreadArg *get_thread_arg(int tid) {
+    if (!g_targs[tid])
+        g_targs[tid] = calloc(1, sizeof(SearchThreadArg));
+    return g_targs[tid];
+}
+
+/* Reset the per-go volatile fields of a persistent arg. */
+static void prep_thread_arg(SearchThreadArg *arg, Board *b,
+                            SearchLimits *lim, int tid, ThreadResult *res,
+                            long start_ms, int allotted_ms, int max_time_ms) {
+    arg->board_copy      = *b;
+    arg->limits          = lim;
+    arg->thread_id       = tid;
+    arg->result          = res;
+    arg->si.limits        = lim;
+    arg->si.start_time_ms = start_ms;
+    arg->si.allotted_ms   = allotted_ms;
+    arg->si.max_time_ms   = max_time_ms;
+    arg->si.thread_id     = tid;   /* for g_thread_nodes tracking */
+    arg->si.nodes         = 0;
+    arg->si.seldepth      = 0;
+}
+
+void search_reset_heuristics(void) {
+    for (int i = 0; i < 64; i++) {
+        if (!g_targs[i]) continue;
+        memset(&g_targs[i]->si, 0, sizeof(SearchInfo));
+        /* si.limits will be re-pointed by the next search() call. */
+    }
 }
 
 void search(Board *b, SearchLimits *lim) {
@@ -1769,22 +2028,16 @@ void search(Board *b, SearchLimits *lim) {
     if (num_threads == 1) {
         ThreadResult result = {0};
         g_thread_nodes[0].count = 0;  /* reset shared node counter */
-        /* Allocate on heap — SearchInfo is ~340KB, too large for stack. */
-        SearchThreadArg *arg = calloc(1, sizeof(SearchThreadArg));
+        /* Persistent arg (see get_thread_arg) — SearchInfo is ~470KB,
+         * far too large for the stack. */
+        SearchThreadArg *arg = get_thread_arg(0);
         if (!arg) {
             printf("bestmove 0000\n");
             fflush(stdout);
             return;
         }
-        arg->board_copy   = *b;  /* copy board */
-        arg->limits       = lim;
-        arg->thread_id    = 0;
-        arg->result       = &result;
-        arg->si.limits        = lim;
-        arg->si.start_time_ms = start_ms;
-        arg->si.allotted_ms   = allotted_ms;
-        arg->si.max_time_ms   = max_time_ms;
-        arg->si.thread_id     = 0;  /* for g_thread_nodes tracking */
+        prep_thread_arg(arg, b, lim, 0, &result, start_ms,
+                        allotted_ms, max_time_ms);
 
         search_thread(arg);
 
@@ -1801,7 +2054,6 @@ void search(Board *b, SearchLimits *lim) {
             printf("bestmove %s\n", mv_str);
         }
         fflush(stdout);
-        free(arg);
 
 #ifdef EVAL_PROFILE
         eval_profile_print();
@@ -1814,23 +2066,17 @@ void search(Board *b, SearchLimits *lim) {
     SearchThreadArg *args[64];
     ThreadResult    results[64];
 
-    /* Allocate thread args on heap (each is ~350KB). */
+    /* CORR-PERSIST: lazily-allocated persistent args (see get_thread_arg).
+     * Tables survive across moves; only volatile fields reset. */
     for (int i = 0; i < num_threads && i < 64; i++) {
-        args[i] = calloc(1, sizeof(SearchThreadArg));
+        args[i] = get_thread_arg(i);
         if (!args[i]) { num_threads = i; break; }
-        args[i]->board_copy      = *b;
-        args[i]->si.limits        = lim;
-        args[i]->si.start_time_ms = start_ms;
-        args[i]->si.allotted_ms   = allotted_ms;
-        args[i]->si.max_time_ms   = max_time_ms;
-        args[i]->si.thread_id     = i;  /* for g_thread_nodes tracking */
-        args[i]->limits    = lim;
-        args[i]->thread_id = i;
-        args[i]->result    = &results[i];
         results[i].best_move = NULL_MOVE;
         results[i].score     = 0;
         results[i].depth     = 0;
         results[i].finished  = false;
+        prep_thread_arg(args[i], b, lim, i, &results[i], start_ms,
+                        allotted_ms, max_time_ms);
         g_thread_nodes[i].count = 0;  /* reset shared node counter */
     }
 
@@ -1927,10 +2173,8 @@ void search(Board *b, SearchLimits *lim) {
     }
     fflush(stdout);
 
-    /* Free thread args. */
-    for (int i = 0; i < num_threads && i < 64; i++) {
-        free(args[i]);
-    }
+    /* CORR-PERSIST: args are intentionally NOT freed — they hold the
+     * heuristic tables that persist across moves within a game. */
 
 #ifdef EVAL_PROFILE
     eval_profile_print();

@@ -44,6 +44,15 @@ typedef struct {
 /* Global eval weights — initialised to compiled defaults. */
 extern EvalWeights EW;
 
+/* PST table-of-tables and material-imbalance quadratic coefficients.
+ * Defined in eval.c; read by simd.c to build its flat gather tables.
+ * (See simd.h — AVX2 / AVX-512 kernels for the evaluate()/negamax()
+ * hot loops.) */
+extern const int * const PST_MG[6];
+extern const int * const PST_EG[6];
+extern const int QuadOurs[6][6];
+extern const int QuadTheirs[6][6];
+
 /* Initialise EW from compiled defaults.  Call once at startup. */
 void eval_weights_init(void);
 

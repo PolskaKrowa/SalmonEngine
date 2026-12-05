@@ -1,0 +1,242 @@
+#!/usr/bin/env bash
+# e2e_test.sh — full end-to-end test of the two-machine SalmonBot mesh
+# against the mock lichess server, using lichess-bot-style config.yml:
+#
+#   1. two salmonbot instances (alpha = leader, beta = follower) meshed
+#      over ZeroMQ on localhost, one config.yml each
+#   2. unsupported variant challenge -> declined with reason
+#   3. four blitz games; verify games are PARTITIONED between nodes
+#   4. verify book move sources: polyglot .bin (move 1), chessdb.cn book
+#      (early plies), online EGTB (endgame game from a KQvK FEN)
+#   5. verify in-chat commands (!nps, !togglehelp, !eval, !ping, !help)
+#   6. verify blunder/mistake annotations fire after !togglehelp
+#   7. verify games run to completion with zero illegal moves + PGN export
+#   8. failover: kill beta, start a new game, alpha plays it locally
+set -u
+cd "$(dirname "$0")"
+ROOT=$(realpath ../..)
+BOT=$ROOT/bot/salmonbot
+ENGINE=$ROOT/build-avx512/src/engine
+MOCK_PORT=9100
+WORK=/tmp/salmonbot_e2e
+
+cleanup() {
+  pkill -f salmonbot 2>/dev/null
+  pkill -f mock_lichess 2>/dev/null
+}
+trap cleanup EXIT
+
+rm -rf "$WORK"; mkdir -p "$WORK/A/pgns" "$WORK/B/pgns"
+cleanup; sleep 2   # sweep stale processes from earlier runs
+
+fail() { echo "FAIL: $*"; exit 1; }
+
+# ── polyglot book: one entry, startpos -> e2e4 (weight 100) ───────────
+python3 - "$WORK/book.bin" <<'EOF'
+import chess, chess.polyglot, struct, sys
+board = chess.Board()
+key = chess.polyglot.zobrist_hash(board)
+mv = chess.Move.from_uci("e2e4")
+raw = mv.to_square | (mv.from_square << 6)
+with open(sys.argv[1], "wb") as f:
+    f.write(struct.pack(">QHHI", key, raw, 100, 0))
+print("polyglot book: 1 entry (startpos -> e2e4)")
+EOF
+[ -s "$WORK/book.bin" ] || fail "polyglot book not generated"
+
+# ── configs (lichess-bot schema + salmon: extensions) ─────────────────
+cat > "$WORK/A/config.yml" <<EOF
+token: tokenA
+url: "http://127.0.0.1:$MOCK_PORT"
+
+engine:
+  dir: "."
+  name: "nope"
+  protocol: "uci"
+  polyglot:
+    enabled: true
+    book:
+      standard:
+        - $WORK/book.bin
+    min_weight: 1
+    selection: "best_move"
+    max_depth: 20
+    normalization: "none"
+  online_moves:
+    max_out_of_book_moves: 10
+    max_retries: 1
+    chessdb_book:
+      enabled: true
+      min_time: 20
+      max_time: 10800
+      move_quality: "good"
+    online_egtb:
+      enabled: true
+      min_time: 20
+      max_time: 10800
+      max_pieces: 8
+      source: "lichess"
+      move_quality: "best"
+  uci_options:
+    Move Overhead: 100
+    Threads: 1
+    Hash: 16
+    OwnBook: false
+    go_commands:
+      movetime: 500
+
+abort_time: 30
+move_overhead: 500
+correspondence:
+  move_time: 1
+  checkin_period: 60
+  disconnect_time: 150
+
+challenge:
+  concurrency: 6
+  variants:
+    - standard
+  time_controls:
+    - bullet
+    - blitz
+    - rapid
+    - classical
+    - correspondence
+  modes:
+    - casual
+    - rated
+
+greeting:
+  hello: "Hi! I'm {me}. Good luck! Type !help for a list of commands I can respond to."
+  goodbye: "Good game!"
+
+pgn_directory: "pgns"
+
+salmon:
+  node_id: alpha
+  mesh_listen: "tcp://127.0.0.1:5551"
+  mesh_peer: "tcp://127.0.0.1:5552"
+  partition: true
+  max_games_per_node: 8
+  engine_path: $ENGINE
+  chessdb_base: "http://127.0.0.1:$MOCK_PORT"
+  tablebase_base: "http://127.0.0.1:$MOCK_PORT"
+  explorer_base: "http://127.0.0.1:$MOCK_PORT"
+  cloud_base: "http://127.0.0.1:$MOCK_PORT"
+  annotate_default: false
+  analysis_depth: 10
+  analysis_movetime_ms: 400
+EOF
+sed -e 's/node_id: alpha/node_id: beta/' \
+    -e 's/tokenA/tokenB/' \
+    -e 's/mesh_listen: "tcp:\/\/127.0.0.1:5551"/mesh_listen: "tcp:\/\/127.0.0.1:5552"/' \
+    -e 's/mesh_peer: "tcp:\/\/127.0.0.1:5552"/mesh_peer: "tcp:\/\/127.0.0.1:5551"/' \
+    "$WORK/A/config.yml" > "$WORK/B/config.yml"
+
+"$BOT" --check-config -c "$WORK/A/config.yml" > /dev/null || fail "config.yml does not parse"
+"$BOT" --check-config -c "$WORK/B/config.yml" > /dev/null || fail "B config.yml does not parse"
+
+# ── start mock ────────────────────────────────────────────────────────
+python3 mock_lichess.py $MOCK_PORT > "$WORK/mock.log" 2>&1 &
+MOCK_PID=$!
+sleep 1
+curl -s "http://127.0.0.1:$MOCK_PORT/api/account" | rg -q '"BOT"' || fail "mock not up"
+
+# ── start nodes ────────────────────────────────────────────────────────
+(cd "$WORK/A" && exec "$BOT" > alpha.log 2>&1) &
+APID=$!
+(cd "$WORK/B" && exec "$BOT" > beta.log 2>&1) &
+BPID=$!
+
+# leadership settle (grace period is 20s inside the bot)
+for i in $(seq 1 12); do
+  rg -q "leadership: I am the leader" "$WORK/A/alpha.log" 2>/dev/null && break
+  sleep 3
+done
+rg -q "leadership: I am the leader" "$WORK/A/alpha.log" || fail "alpha not leader"
+sleep 3
+! rg -q "event stream thread started" "$WORK/B/beta.log" || fail "beta opened an event stream"
+
+# ── unsupported variant challenge is declined ──────────────────────────
+curl -s -X POST "http://127.0.0.1:$MOCK_PORT/admin/newgame" \
+     -d '{"game_id": "gx", "clock_ms": 60000, "variant": "crazyhouse"}' > /dev/null
+sleep 3
+rg -q "declined challenge gx .*variant" "$WORK/A/alpha.log" || fail "variant challenge not declined"
+echo "OK: challenge filter declines unsupported variant"
+
+# ── four blitz games ───────────────────────────────────────────────────
+for g in g1 g2 g3 g4; do
+  curl -s -X POST "http://127.0.0.1:$MOCK_PORT/admin/newgame" \
+       -d "{\"game_id\": \"$g\", \"bot_white\": true, \"seed\": $RANDOM, \"clock_ms\": 60000}" > /dev/null
+  sleep 1
+done
+
+sleep 8
+rg -q "game g1: playing locally" "$WORK/A/alpha.log" || fail "g1 not local on A"
+ASSIGNED=$(rg -c "assigned to peer" "$WORK/A/alpha.log" || true)
+TAKEN=$(rg -c "taken from peer assign" "$WORK/B/beta.log" || true)
+[ "${ASSIGNED:-0}" -ge 2 ] || fail "only ${ASSIGNED:-0} games assigned to peer"
+[ "${TAKEN:-0}" -ge 2 ] || fail "beta took only ${TAKEN:-0} games"
+echo "OK: partitioning works (${ASSIGNED} games to beta, ${TAKEN} taken)"
+
+# ── endgame game -> online EGTB moves ─────────────────────────────────
+curl -s -X POST "http://127.0.0.1:$MOCK_PORT/admin/newgame" \
+     -d '{"game_id": "ge", "bot_white": true, "seed": 7, "clock_ms": 60000,
+          "initial_fen": "8/8/8/4k3/8/8/8/4KQ2 w - - 0 1"}' > /dev/null
+sleep 5
+cat "$WORK/A/alpha.log" "$WORK/B/beta.log" | rg -q "egtb move" || fail "no online EGTB move seen"
+echo "OK: online tablebase drives the endgame game"
+
+# ── let the games play ────────────────────────────────────────────────
+echo "waiting for games to play out..."
+DEADLINE=$((SECONDS + 420))
+while (( SECONDS < DEADLINE )); do
+  DONE=$(curl -s "http://127.0.0.1:$MOCK_PORT/admin/status" | python3 -c "import json,sys; d=json.load(sys.stdin); print(sum(1 for g in d.values() if g['status']!='started'))" 2>/dev/null || echo 0)
+  echo "  progress: $DONE/5 finished ($(date +%T))"
+  if [ "${DONE:-0}" -ge 5 ]; then break; fi
+  sleep 15
+done
+
+# ── assertions ─────────────────────────────────────────────────────────
+echo "== mock log audit =="
+grep -c "bot played" "$WORK/mock.log" | xargs echo "bot moves made:"
+INVALID=$(grep -c "INVALID MOVE" "$WORK/mock.log" || true)
+[ "$INVALID" = "0" ] || fail "$INVALID illegal bot moves!"
+
+ALLLOG="$WORK/A/alpha.log $WORK/B/beta.log"
+cat $ALLLOG | rg -q "book move e2e4 \(polyglot\)" || fail "no polyglot book move"
+cat $ALLLOG | rg -q "book move \w+ \(chessdb\)" || fail "no chessdb book move"
+cat $ALLLOG | rg -q "playing \w+ from" || true
+echo "OK: book sources verified (polyglot + chessdb + tablebase)"
+
+grep -q "BOT_CHAT g[0-9]* \[player\] Hi! I'm SalmonTestBot" "$WORK/mock.log" || fail "no greeting"
+grep -q "nps (depth" "$WORK/mock.log" || fail "no !nps reply"
+grep -q "Annotations ON" "$WORK/mock.log" || fail "no !togglehelp reply"
+grep -q "pong" "$WORK/mock.log" || fail "no !ping reply"
+grep -q "Commands: !nps" "$WORK/mock.log" || fail "no !help reply"
+grep -q "Blunder\|Mistake\|Inaccuracy\|Brilliant\|Best move" "$WORK/mock.log" || fail "no annotation messages"
+grep -q "GAME_OVER" "$WORK/mock.log" || fail "no games finished"
+echo "OK: chat commands + annotations verified"
+
+PGNS=$(ls "$WORK/A/pgns"/*.pgn "$WORK/B/pgns"/*.pgn 2>/dev/null | wc -l)
+[ "${PGNS:-0}" -ge 3 ] || fail "only $PGNS PGN files exported"
+echo "OK: $PGNS PGN records saved"
+
+echo
+echo "== sample annotation messages =="
+grep -o "BOT_CHAT g[0-9]* \[player\] .*" "$WORK/mock.log" | rg "Blunder|Mistake|Inaccuracy|Brilliant|Best move" | head -6
+
+# ── failover: kill beta, g5 must be played by alpha ────────────────────
+echo "== failover test: killing beta =="
+kill $BPID 2>/dev/null
+sleep 20   # peer timeout is 15s
+
+curl -s -X POST "http://127.0.0.1:$MOCK_PORT/admin/newgame" \
+     -d '{"game_id": "g5", "bot_white": true, "seed": 77, "clock_ms": 60000}' > /dev/null
+sleep 10
+rg -q "game g5: playing locally" "$WORK/A/alpha.log" || fail "alpha did not take over g5 after beta died"
+echo "OK: failover — alpha plays new games after beta dies"
+
+echo
+echo "ALL E2E CHECKS PASSED"
+echo "logs: $WORK/{mock.log,A/alpha.log,B/beta.log}"

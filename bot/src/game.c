@@ -1,0 +1,986 @@
+/* game.c — one thread per game: lichess game stream + engine subprocess.
+ *
+ * Mirrors lichess-bot's play_game loop:
+ *   gameFull   -> colours, clock, board resync, greeting on first move
+ *   gameState  -> board resync from the authoritative full move list;
+ *                 on our turn: external move chain (polyglot book ->
+ *                 online EGTB -> chessdb -> cloud -> explorer) then the
+ *                 engine search with upstream time management
+ *                 (move_overhead, first-move budget, correspondence
+ *                 move_time, go_commands overrides, fake_think_time,
+ *                 rate_limiting_delay); draw_or_resign from rolling
+ *                 scores; takeback offers accepted up to a limit;
+ *                 abort/terminate/disconnect timers.
+ *   chatLine   -> !nps / !eval / !togglehelp / !help / !ping / !about
+ *
+ * Move-quality coaching (see classify.c) stays a SalmonBot extra: while the
+ * opponent thinks, the engine pre-analyses their position; the reply search
+ * then classifies their move (loss = pre_score + reply_score).
+ */
+#include "bot.h"
+
+static void *game_thread(void *arg);
+
+/* ─────────────────────────────────────────────────────────────────── */
+
+typedef struct {
+    char        game_id[16];
+    pthread_t   th;
+    atomic_bool stop;
+    atomic_bool done;
+} GameCtx;
+
+/* forward decls */
+static void handle_game_state(Game *g, JVal *j);
+static void do_our_move(Game *g, long wtime, long btime, long winc, long binc,
+                        bool opp_offers_draw);
+
+/* thread registry (main thread reaps) */
+static GameCtx *g_regs[64];
+static int      g_regs_n = 0;
+static pthread_mutex_t g_regs_mtx = PTHREAD_MUTEX_INITIALIZER;
+static game_done_cb g_done_cb = NULL;
+
+void game_set_done_cb(game_done_cb cb) { g_done_cb = cb; }
+
+bool game_spawn(const char *game_id) {
+    GameCtx *gc = calloc(1, sizeof *gc);
+    if (!gc) return false;
+    snprintf(gc->game_id, sizeof gc->game_id, "%s", game_id);
+    atomic_store(&gc->stop, false);
+    atomic_store(&gc->done, false);
+
+    pthread_mutex_lock(&g_regs_mtx);
+    if (g_regs_n >= 64) {
+        pthread_mutex_unlock(&g_regs_mtx);
+        free(gc);
+        LOGE("too many games to spawn");
+        return false;
+    }
+    g_regs[g_regs_n++] = gc;
+    pthread_mutex_unlock(&g_regs_mtx);
+
+    if (pthread_create(&gc->th, NULL, game_thread, gc) != 0) {
+        LOGE("pthread_create failed for game %s", game_id);
+        free(gc);
+        return false;
+    }
+    return true;
+}
+
+int game_active_count(void) {
+    int n = 0;
+    pthread_mutex_lock(&g_regs_mtx);
+    for (int i = 0; i < g_regs_n; i++)
+        if (!atomic_load(&g_regs[i]->done)) n++;
+    pthread_mutex_unlock(&g_regs_mtx);
+    return n;
+}
+
+/* Join finished threads; call done_cb for each (main thread context). */
+void game_reap(void) {
+    pthread_mutex_lock(&g_regs_mtx);
+    for (int i = 0; i < g_regs_n; ) {
+        GameCtx *gc = g_regs[i];
+        if (atomic_load(&gc->done)) {
+            pthread_join(gc->th, NULL);
+            if (g_done_cb) g_done_cb(gc->game_id);
+            free(gc);
+            memmove(&g_regs[i], &g_regs[i + 1],
+                    (size_t)(g_regs_n - i - 1) * sizeof gc);
+            g_regs_n--;
+        } else {
+            i++;
+        }
+    }
+    pthread_mutex_unlock(&g_regs_mtx);
+}
+
+void game_stop_all(void) {
+    pthread_mutex_lock(&g_regs_mtx);
+    for (int i = 0; i < g_regs_n; i++)
+        atomic_store(&g_regs[i]->stop, true);
+    pthread_mutex_unlock(&g_regs_mtx);
+}
+
+void game_join_all(void) {
+    game_stop_all();
+    for (int i = 0; i < 50; i++) {   /* <= 5s for graceful stop */
+        game_reap();
+        pthread_mutex_lock(&g_regs_mtx);
+        int n = g_regs_n;
+        pthread_mutex_unlock(&g_regs_mtx);
+        if (n == 0) return;
+        msleep(100);
+    }
+    game_reap();
+}
+
+bool game_is_active(const char *id) {
+    bool active = false;
+    pthread_mutex_lock(&g_regs_mtx);
+    for (int i = 0; i < g_regs_n; i++) {
+        if (strcmp(g_regs[i]->game_id, id) == 0 &&
+            !atomic_load(&g_regs[i]->done)) {
+            active = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_regs_mtx);
+    return active;
+}
+
+/* ── small helpers ─────────────────────────────────────────────── */
+
+static void post_chat(Game *g, const char *room, const char *text) {
+    char path[96], f_room[16], f_text[600];
+    snprintf(path, sizeof path, "/api/bot/game/%s/chat", g->game_id);
+    snprintf(f_room, sizeof f_room, "room=%s", room);
+    snprintf(f_text, sizeof f_text, "text=%.500s", text);
+    char *fields[3] = { f_room, f_text, NULL };
+    int code = lichess_post(path, fields);
+    if (code != 200)
+        LOGW("chat post %d (game %s)", code, g->game_id);
+}
+
+/* convert a UCI-mate score to a centipawn equivalent for arithmetic */
+static int mate_to_cp(int mate_in) {
+    if (mate_in > 0) return 2500 - mate_in * 20;
+    if (mate_in < 0) return -2500 - mate_in * 20;
+    return 0;
+}
+
+static int clamp(int v, int lo, int hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+/* POST our move; if lichess rejects a castling encoding, retry with the
+ * king-to-rook form (e1g1 -> e1h1) — both conventions exist in the wild. */
+static bool post_move(Game *g, const char *uci, bool offering_draw) {
+    char path[112], f_draw[32];
+    snprintf(path, sizeof path, "/api/bot/game/%s/move/%s", g->game_id, uci);
+    snprintf(f_draw, sizeof f_draw, "offeringDraw=%s",
+             offering_draw ? "true" : "false");
+    char *fields[2] = { f_draw, NULL };
+    int code = lichess_post(path, fields);
+    if (code == 200) return true;
+
+    if (strlen(uci) == 4) {   /* maybe castling encoding mismatch */
+        Move m = uci_to_move(&g->board, uci);
+        MoveType mt = (m != NULL_MOVE) ? MOVE_TYPE(m) : 0;
+        if (mt == MT_KCASTLE || mt == MT_QCASTLE) {
+            int from = MOVE_FROM(m), to = MOVE_TO(m);
+            int rt = (to > from) ? (from | 7) : (from & ~7);   /* rook square */
+            char alt[8];
+            snprintf(alt, sizeof alt, "%c%c%c%c",
+                     "abcdefgh"[from & 7], "12345678"[from >> 3],
+                     "abcdefgh"[rt & 7],   "12345678"[rt >> 3]);
+            snprintf(path, sizeof path, "/api/bot/game/%s/move/%s",
+                     g->game_id, alt);
+            code = lichess_post(path, fields);
+            if (code == 200) return true;
+        }
+    }
+    LOGW("move post failed: %d (game %s, move %s)", code, g->game_id, uci);
+    return false;
+}
+
+/* ── engine position setup ─────────────────────────────────────── */
+
+static void engine_set_position(Game *g) {
+    if (strcmp(g->initial_fen, "startpos") == 0)
+        engine_send(g->eng, "position startpos moves %s\n", g->moves_uci);
+    else
+        engine_send(g->eng, "position fen %s moves %s\n",
+                    g->initial_fen, g->moves_uci);
+}
+
+/* Start (or restart) the background pre-analysis for the CURRENT board
+ * (which is always the opponent-to-move position when we call this). */
+static void start_pre_analysis(Game *g) {
+    if (g->pre_pending) return;   /* already running for this ply */
+    if (g->current_ply == g->pre_ply && g->pre_valid) return;  /* fresh */
+    engine_set_position(g);
+    engine_send(g->eng, "go depth %d movetime %d\n",
+                g_cfg.salmon.analysis_depth, g_cfg.salmon.analysis_movetime_ms);
+    g->pre_pending = true;
+    g->pre_valid   = false;
+    g->pre_ply     = g->current_ply;
+}
+
+/* Drain async engine output (info lines / bestmove of the pre-analysis). */
+static void drain_engine(Game *g) {
+    char line[2048];
+    SearchResult tmp = {0};
+    int n;
+    while ((n = engine_readline(g->eng, line, sizeof line, 0)) > 0) {
+        if (strncmp(line, "info ", 5) == 0) {
+            parse_info_static(line + 5, &tmp);
+            g->pre_score  = tmp.score;
+            g->pre_mate   = tmp.mate;
+            g->pre_mate_in = tmp.mate_in;
+        } else if (strncmp(line, "bestmove ", 9) == 0) {
+            sscanf(line + 9, "%7s", g->pre_best);
+            g->pre_pending = false;
+            g->pre_valid   = true;
+            return;
+        }
+    }
+    if (n < 0) {
+        g->pre_pending = false;   /* engine died; will be handled on next go */
+    }
+}
+
+/* Stop a pending pre-analysis and collect its partial result. */
+static void finish_pre_analysis(Game *g) {
+    if (!g->pre_pending) return;
+    engine_stop(g->eng);
+    char line[2048];
+    long t0 = now_ms();
+    while (now_ms() - t0 < 3000) {
+        int n = engine_readline(g->eng, line, sizeof line, 200);
+        if (n < 0) break;
+        if (n == 0) continue;
+        if (strncmp(line, "info ", 5) == 0) {
+            SearchResult tmp = {0};
+            parse_info_static(line + 5, &tmp);
+            g->pre_score  = tmp.score;
+            g->pre_mate   = tmp.mate;
+            g->pre_mate_in = tmp.mate_in;
+        } else if (strncmp(line, "bestmove ", 9) == 0) {
+            sscanf(line + 9, "%7s", g->pre_best);
+            break;
+        }
+    }
+    g->pre_pending = false;
+    g->pre_valid   = true;   /* partial depth still useful */
+}
+
+/* ── classification of the opponent's move ─────────────────────── */
+
+static void annotate_opponent_move(Game *g, SearchResult *r) {
+    if (!g->help_on || !g->opp_moved || !g->pre_valid) return;
+
+    /* board BEFORE the opponent's last move (for SAN + sac detection):
+     * rebuild from the full list minus the final move. */
+    Board before;
+    {
+        char cut[4096];
+        snprintf(cut, sizeof cut, "%s", g->moves_uci);
+        char *sp = strrchr(cut, ' ');
+        if (sp) *sp = '\0'; else cut[0] = '\0';
+        if (strcmp(g->initial_fen, "startpos") == 0)
+            board_start_pos(&before);
+        else
+            board_from_fen(&before, g->initial_fen);
+        apply_uci_moves(&before, cut, NULL, 0);
+    }
+
+    char last_uci[8];
+    snprintf(last_uci, sizeof last_uci, "%s", g->opp_last_uci);
+    Move m = uci_to_move(&before, last_uci);
+    if (m == NULL_MOVE) return;   /* shouldn't happen */
+
+    char san[16];
+    move_to_san(&before, m, san, sizeof san);
+    snprintf(g->opp_last_san, sizeof g->opp_last_san, "%s", san);
+
+    int s_before = g->pre_mate ? mate_to_cp(g->pre_mate_in) : g->pre_score;
+    int s_after  = r->mate ? mate_to_cp(r->mate_in) : r->score;
+    /* user POV after their move = -s_after (r is from OUR pov) */
+    int loss = s_before + s_after;
+    loss = clamp(loss, 0, 2500);
+
+    bool is_best = strcmp(last_uci, g->pre_best) == 0;
+
+    /* sacrifice detection: gives up material and the destination is
+     * attacked by us, yet the engine still calls it best. */
+    bool is_sac = false;
+    if (is_best) {
+        PieceType moved_pt = piece_type(before.mailbox[MOVE_FROM(m)]);
+        PieceType cap_pt   = piece_type(before.mailbox[MOVE_TO(m)]);
+        cap_pt = (MOVE_TYPE(m) == MT_EP) ? PAWN : cap_pt;
+        int diff = piece_material(moved_pt) - piece_material(cap_pt);
+        if (diff >= 150) {
+            Board after = before;
+            make_move(&after, m);
+            if (is_square_attacked(&after, MOVE_TO(m), (Color)(before.side)))
+                is_sac = true;
+        }
+    }
+
+    MoveCtx ctx = {
+        .loss_cp     = loss,
+        .is_best     = is_best,
+        .was_losing  = s_before <= -150,
+        .is_sac      = is_sac,
+        .allows_mate = r->mate && r->mate_in > 0,
+        .mate_in     = (r->mate && r->mate_in > 0) ? r->mate_in : 0,
+    };
+    QualityClass q = classify_move(&ctx);
+
+    char best_san[16] = "";
+    if (g->pre_best[0]) {
+        Move bm = uci_to_move(&before, g->pre_best);
+        if (bm != NULL_MOVE) move_to_san(&before, bm, best_san, sizeof best_san);
+    }
+
+    char msg[600];
+    quality_message(q, &ctx, san, best_san, msg, sizeof msg);
+    post_chat(g, "player", msg);
+    g->ever_annotated = true;
+
+    switch (q) {
+        case QC_BRILLIANT: g->n_brill++; break;
+        case QC_BEST:      g->n_best++;  break;
+        case QC_EXCELLENT: g->n_excel++; break;
+        case QC_GOOD:      g->n_good++;  break;
+        case QC_INACCURACY:g->n_inac++; break;
+        case QC_MISTAKE:   g->n_mist++; break;
+        case QC_BLUNDER:   g->n_blund++; break;
+    }
+    LOGI("[%s] opponent move %s: %s (%dcp)", g->game_id, san, quality_name(q), loss);
+}
+
+/* ── time management (upstream semantics) ──────────────────────── */
+
+static int compute_movetime(Game *g, long my_time_ms, long my_inc_ms) {
+    const EngineCfg *ec = &g_cfg.engine;
+    if (ec->go_commands.movetime > 0)
+        return (int)ec->go_commands.movetime;      /* explicit override */
+
+    if (g->current_ply < 2) {
+        /* upstream first_move_time: fixed 10 s (lichess allows 30) */
+        int t = 10000;
+        if (g->has_clock && my_time_ms > 0) {
+            long cap = my_time_ms - g_cfg.move_overhead - 1000;
+            if (cap < 500) cap = 500;
+            if (t > cap) t = (int)cap;
+        }
+        return t;
+    }
+
+    if (!g->has_clock || my_time_ms <= 0) {
+        /* correspondence: correspondence.move_time, capped by the clock */
+        int t = g_cfg.correspondence.move_time * 1000;
+        if (g->has_clock && my_time_ms > 0) {
+            long cap = my_time_ms - g_cfg.move_overhead;
+            if (cap < 500) cap = 500;
+            if (t > cap) t = (int)cap;
+        }
+        return t;
+    }
+
+    /* real-time clock: our own budget formula — salmonengine's go has a
+     * default depth limit that would ignore wtime/btime, so we compute
+     * movetime here (mirrors what python-chess + Move Overhead achieve) */
+    long avail = my_time_ms - g_cfg.move_overhead;
+    if (avail < 100) avail = 100;
+    int t = (int)(avail / 30 + my_inc_ms / 2);
+    if (t < 100)  t = 100;
+    if (t > 15000) t = 15000;
+    return t;
+}
+
+static void build_go_params(const char *out, size_t cap, int movetime) {
+    const EngineCfg *ec = &g_cfg.engine;
+    if (ec->go_commands.depth > 0)
+        snprintf((char *)out, cap, "movetime %d depth %d",
+                 movetime, ec->go_commands.depth);
+    else if (ec->go_commands.nodes > 0)
+        snprintf((char *)out, cap, "movetime %d nodes %d",
+                 movetime, ec->go_commands.nodes);
+    else
+        snprintf((char *)out, cap, "movetime %d", movetime);
+}
+
+/* upstream fake_think_time: pretend to think when >9 moves played */
+static long fake_think_ms(Game *g, long my_time_ms) {
+    if (!g_cfg.fake_think_time || g->current_ply <= 10) return 0;
+    long remaining = my_time_ms - g_cfg.move_overhead;
+    if (remaining < 0) remaining = 0;
+    double delay = remaining * 0.025;
+    double accel = pow(0.99, (double)(g->current_ply - 10));
+    long ms = (long)(delay * accel);
+    if (ms > remaining - 500) ms = remaining - 500;
+    if (ms < 0) ms = 0;
+    return ms;
+}
+
+/* rolling draw/resign decision from OUR last scores (upstream logic) */
+static void push_score(Game *g, int score_our_pov) {
+    if (g->score_hist_n < 24) g->score_hist[g->score_hist_n++] = score_our_pov;
+    else {
+        memmove(g->score_hist, g->score_hist + 1, sizeof(int) * 23);
+        g->score_hist[23] = score_our_pov;
+    }
+}
+
+static bool rolling_resign(const Game *g) {
+    const DrawResignCfg *dr = &g_cfg.engine.draw_or_resign;
+    if (!dr->resign_enabled || g->score_hist_n < dr->resign_moves) return false;
+    int n = dr->resign_moves;
+    for (int i = g->score_hist_n - n; i < g->score_hist_n; i++)
+        if (g->score_hist[i] > dr->resign_score) return false;
+    return true;
+}
+
+static bool rolling_draw_offer(const Game *g) {
+    const DrawResignCfg *dr = &g_cfg.engine.draw_or_resign;
+    if (!dr->offer_draw_enabled || g->score_hist_n < dr->offer_draw_moves) return false;
+    int n = dr->offer_draw_moves;
+    if (board_piece_count(&g->board) > dr->offer_draw_pieces) return false;
+    for (int i = g->score_hist_n - n; i < g->score_hist_n; i++)
+        if (abs(g->score_hist[i]) > dr->offer_draw_score) return false;
+    return true;
+}
+
+/* ── our move ──────────────────────────────────────────────────── */
+
+static void do_our_move(Game *g, long wtime, long btime, long winc, long binc,
+                        bool opp_offers_draw) {
+    /* collect any pending pre-analysis (its score judges the last move) */
+    finish_pre_analysis(g);
+    engine_set_position(g);
+
+    long my_time = (g->my_color == WHITE) ? wtime : btime;
+    long my_inc  = (g->my_color == WHITE) ? winc  : binc;
+
+    /* ── external move chain (books / tablebases) ─────────────────── */
+    BookMove bm;
+    books_decide(g, my_time, &bm);
+
+    if (bm.have && bm.resign && g->current_ply >= 2) {
+        LOGI("[%s] resigning on tablebase verdict (wdl -2)", g->game_id);
+        char path[96];
+        snprintf(path, sizeof path, "/api/bot/game/%s/resign", g->game_id);
+        lichess_post(path, NULL);
+        g->over = true;
+        return;
+    }
+
+    if (bm.have && !bm.resign) {
+        Move m = uci_to_move(&g->board, bm.uci);
+        if (m != NULL_MOVE) {
+            bool accept_draw = opp_offers_draw && bm.offer_draw;
+            LOGI("[%s] playing %s from %s", g->game_id, bm.uci,
+                 books_source_name(bm.source));
+            if (post_move(g, bm.uci, accept_draw)) {
+                g->submitted_plies++;
+                make_move(&g->board, m);
+                char mu[8]; move_to_uci(m, mu);
+                if (strlen(g->moves_uci) + 8 < sizeof g->moves_uci) {
+                    if (g->moves_uci[0]) strcat(g->moves_uci, " ");
+                    strcat(g->moves_uci, mu);
+                }
+                g->current_ply++;
+                g->opp_moved = false;
+                msleep(g_cfg.rate_limiting_delay);
+                if (g->current_ply > 0) start_pre_analysis(g);
+                return;
+            }
+            msleep(1000);
+            return;
+        }
+        LOGW("[%s] book move %s not legal here — searching", g->game_id, bm.uci);
+    }
+
+    /* ── engine search ────────────────────────────────────────────── */
+    int movetime_ms = compute_movetime(g, my_time, my_inc);
+    char go_params[64];
+    build_go_params(go_params, sizeof go_params, movetime_ms);
+
+    /* the hard timeout guards against a wedged engine */
+    int hard_ms = movetime_ms * 20 + 5000;
+
+    SearchResult r;
+    bool ok = engine_go(g->eng, go_params, &r, hard_ms);
+
+    /* one retry after an engine restart (engine_go leaves position lost) */
+    if (!ok) {
+        LOGW("[%s] engine failed during go; restarting", g->game_id);
+        engine_restart(g->eng);
+        engine_set_position(g);
+        ok = engine_go(g->eng, go_params, &r, hard_ms);
+    }
+    if (!ok || !r.ok) {
+        LOGE("[%s] engine unusable — resigning", g->game_id);
+        char path[96];
+        snprintf(path, sizeof path, "/api/bot/game/%s/resign", g->game_id);
+        lichess_post(path, NULL);
+        g->over = true;
+        return;
+    }
+
+    g->stats_valid = true;
+    g->st_nodes = r.nodes;  g->st_nps = r.nps;
+    g->st_time  = r.time_ms; g->st_depth = r.depth;
+    g->st_score = r.score;  g->st_mate = r.mate; g->st_mate_in = r.mate_in;
+
+    int our_eval = r.mate ? mate_to_cp(r.mate_in) : r.score;
+    push_score(g, our_eval);
+
+    /* classify the opponent's move that led here (r is OUR pov) */
+    annotate_opponent_move(g, &r);
+
+    /* resign on rolling bad scores (draw_or_resign.resign_*) */
+    if (rolling_resign(g)) {
+        LOGI("[%s] resigning (score <= %d for %d moves)",
+             g->game_id, g_cfg.engine.draw_or_resign.resign_score,
+             g_cfg.engine.draw_or_resign.resign_moves);
+        char path[96];
+        snprintf(path, sizeof path, "/api/bot/game/%s/resign", g->game_id);
+        lichess_post(path, NULL);
+        g->over = true;
+        return;
+    }
+
+    /* draw offer / acceptance policy */
+    bool offer = false;
+    if (rolling_draw_offer(g)) offer = true;                     /* upstream */
+    if (opp_offers_draw && g_cfg.salmon.accept_draw_when_losing_cp > 0 &&
+        our_eval <= -g_cfg.salmon.accept_draw_when_losing_cp)
+        offer = true;                                            /* salmon ext */
+    bool offering_draw = offer && opp_offers_draw;   /* only act on an offer */
+
+    char uci[8];
+    snprintf(uci, sizeof uci, "%s", r.bestmove);
+
+    long fake = fake_think_ms(g, my_time);
+    if (fake > 0) msleep((int)fake);
+
+    if (post_move(g, uci, offering_draw)) {
+        g->submitted_plies++;
+        /* apply to our board copy for consistency + start next pre-analysis */
+        Move m = uci_to_move(&g->board, uci);
+        if (m != NULL_MOVE) {
+            make_move(&g->board, m);
+            char mu[8]; move_to_uci(m, mu);
+            if (strlen(g->moves_uci) + 8 < sizeof g->moves_uci) {
+                if (g->moves_uci[0]) strcat(g->moves_uci, " ");
+                strcat(g->moves_uci, mu);
+            }
+            g->current_ply++;
+        }
+        g->opp_moved = false;
+        msleep(g_cfg.rate_limiting_delay);
+        if (g->help_on) start_pre_analysis(g);
+        else if (g->current_ply > 0) start_pre_analysis(g); /* cheap: !eval */
+    } else {
+        /* resync on the next gameState; don't loop-retry here */
+        msleep(1000);
+    }
+}
+
+/* ── event handlers ─────────────────────────────────────────────── */
+
+static void say_hello(Game *g) {
+    if (g->greeted || g->current_ply >= 2) return;
+    char hello[512], hello_spec[512];
+    greet_substitute(g_cfg.greeting.hello, g->my_name, g->opp_name,
+                     hello, sizeof hello);
+    greet_substitute(g_cfg.greeting.hello_spectators, g->my_name, g->opp_name,
+                     hello_spec, sizeof hello_spec);
+    if (hello[0]) post_chat(g, "player", hello);
+    if (hello_spec[0]) post_chat(g, "spectator", hello_spec);
+    g->greeted = true;
+}
+
+static void handle_game_full(Game *g, JVal *j) {
+    JVal *white = j_get(j, "white");
+    JVal *black = j_get(j, "black");
+    const char *wn = white ? j_gets(white, "name") : NULL;
+    const char *bn = black ? j_gets(black, "name") : NULL;
+
+    const char *me = g_my_username[0] ? g_my_username : "";
+    if (me[0] && wn && strcasecmp(wn, me) == 0)      g->my_color = WHITE;
+    else if (me[0] && bn && strcasecmp(bn, me) == 0) g->my_color = BLACK;
+    else if (wn && bn && wn[0] && (!bn[0]))
+        g->my_color = WHITE;
+    else {
+        LOGW("[%s] cannot identify our colour (wn=%s bn=%s me=%s) — assuming white",
+              g->game_id, wn ? wn : "?", bn ? bn : "?", me);
+        g->my_color = WHITE;
+    }
+    snprintf(g->opp_name, sizeof g->opp_name, "%s",
+             g->my_color == WHITE ? (bn ? bn : "opponent") : (wn ? wn : "opponent"));
+    snprintf(g->my_name, sizeof g->my_name, "%s", me);
+
+    const char *fen = j_gets(j, "initialFen");
+    snprintf(g->initial_fen, sizeof g->initial_fen, "%s",
+              (fen && *fen && strcmp(fen, "startpos") != 0) ? fen : "startpos");
+
+    JVal *clock = j_get(j, "clock");
+    g->has_clock = (clock != NULL);
+    g->clock_initial_ms = clock ? (long)j_getn(clock, "initial") : 0;
+    g->clock_inc_ms     = clock ? (long)j_getn(clock, "increment") : 0;
+    const char *speed = j_gets(j, "speed");
+    g->is_corr = speed && strcmp(speed, "correspondence") == 0;
+    g->rated = j_getb(j, "rated");
+    JVal *perf = j_get(j, "perf");
+    snprintf(g->perf_name, sizeof g->perf_name, "%s",
+             perf ? (j_gets(perf, "name") ? j_gets(perf, "name") : "") : "");
+
+    LOGI("[%s] game vs %s — we are %s (%s%s)",
+         g->game_id, g->opp_name,
+         g->my_color == WHITE ? "white" : "black",
+         g->has_clock ? "clock" : (g->is_corr ? "correspondence" : "?"),
+         g->rated ? ", rated" : "");
+
+    /* state payload is processed like a gameState event */
+    JVal *state = j_get(j, "state");
+    if (state) {
+        /* a fresh stream: reset bookkeeping before resync */
+        g->current_ply = 0;
+        g->submitted_plies = 0;
+        g->moves_uci[0] = '\0';
+        handle_game_state(g, state);
+    }
+}
+
+static void handle_game_state(Game *g, JVal *j) {
+    const char *status = j_gets(j, "status");
+    if (status && strcmp(status, "started") != 0) {
+        snprintf(g->final_status, sizeof g->final_status, "%s", status);
+        g->over = true;
+        return;
+    }
+
+    const char *moves = j_gets(j, "moves");
+    long wtime = (long)j_getn(j, "wtime");
+    long btime = (long)j_getn(j, "btime");
+    long winc  = (long)j_getn(j, "winc");
+    long binc  = (long)j_getn(j, "binc");
+
+    /* resync board from the authoritative move list */
+    Board nb;
+    if (strcmp(g->initial_fen, "startpos") == 0) board_start_pos(&nb);
+    else if (!board_from_fen(&nb, g->initial_fen)) {
+        LOGE("[%s] bad initial fen", g->game_id);
+        return;
+    }
+    int new_ply = apply_uci_moves(&nb, moves ? moves : "",
+                                  g->moves_uci, sizeof g->moves_uci);
+    if (new_ply < 0) {
+        LOGE("[%s] illegal move in stream: '%.40s'", g->game_id, moves);
+        return;
+    }
+
+    bool opp_moved = (new_ply > g->current_ply) && (nb.side == g->my_color);
+    bool we_moved = (new_ply > g->current_ply) && (nb.side != g->my_color);
+
+    if (opp_moved) {
+        /* last move string (engine convention tail of rebuilt list) */
+        char *sp = strrchr(g->moves_uci, ' ');
+        snprintf(g->opp_last_uci, sizeof g->opp_last_uci, "%.7s",
+                 sp ? sp + 1 : g->moves_uci);
+        g->opp_moved = true;
+    } else if (we_moved) {
+        g->opp_moved = false;
+    }
+
+    g->board = nb;
+    g->current_ply = new_ply;
+    g->last_state_ms = now_ms();
+
+    /* our moves completed should match submitted; resync on gap */
+    int our_done = (g->my_color == WHITE) ? (new_ply + 1) / 2 : new_ply / 2;
+    if (g->submitted_plies < our_done && !opp_moved)
+        g->submitted_plies = our_done;    /* our posted move was echoed */
+
+    /* draw / takeback flags */
+    bool opp_draw = (g->my_color == WHITE) ? j_getb(j, "bdraw")
+                                           : j_getb(j, "wdraw");
+    bool opp_takeback = (g->my_color == WHITE) ? j_getb(j, "btakeback")
+                                                : j_getb(j, "wtakeback");
+    if (opp_takeback && g->board.side != g->my_color) {
+        char path[96];
+        bool accept = g->takebacks_accepted < g_cfg.max_takebacks_accepted;
+        snprintf(path, sizeof path, "/api/bot/game/%s/takeback/%s",
+                 g->game_id, accept ? "accept" : "decline");
+        lichess_post(path, NULL);
+        if (accept) g->takebacks_accepted++;
+        LOGI("[%s] %s takeback offer (%d/%d accepted)", g->game_id,
+             accept ? "accepted" : "declined", g->takebacks_accepted,
+             g_cfg.max_takebacks_accepted);
+    }
+
+    if (g->board.side == g->my_color &&
+        g->submitted_plies == our_done) {
+        /* our turn */
+        say_hello(g);
+        do_our_move(g, wtime, btime, winc, binc, opp_draw);
+    } else if (g->board.side != g->my_color) {
+        /* opponent to move: keep a fresh pre-analysis running */
+        start_pre_analysis(g);
+    }
+}
+
+/* ── activity timers (abort / terminate / correspondence disconnect) ── */
+
+static void check_activity_timers(Game *g) {
+    if (g->over || g->current_ply >= 2) return;   /* not abortable past 1 ply */
+
+    long idle = now_ms() - g->last_state_ms;
+    if (idle < (long)g_cfg.abort_time * 1000) return;
+
+    /* abortable (<= 1 half-move) and idle past abort_time */
+    char path[96];
+    snprintf(path, sizeof path, "/api/bot/game/%s/abort", g->game_id);
+    int code = lichess_post(path, NULL);
+    LOGW("[%s] aborting after %ds inactivity (HTTP %d)",
+         g->game_id, g_cfg.abort_time, code);
+    g->over = true;
+}
+
+/* correspondence: opponent to move and idle past disconnect_time -> exit
+ * (main loop's checkin timer will resume the game when it progresses) */
+static void check_correspondence_disconnect(Game *g) {
+    if (!g->is_corr || g->over) return;
+    if (g->board.side == g->my_color) return;
+    long idle = now_ms() - g->last_state_ms;
+    if (idle > (long)g_cfg.correspondence.disconnect_time * 1000) {
+        LOGI("[%s] correspondence: disconnecting (idle %lds)",
+             g->game_id, idle / 1000);
+        g->over = true;   /* thread exits; game is resumable via checkin */
+    }
+}
+
+/* ── PGN record ─────────────────────────────────────────────────── */
+
+static void save_pgn_record(Game *g) {
+    if (!g_cfg.pgn_directory[0]) return;
+    char path[256], body[8192];
+    snprintf(path, sizeof path, "/game/export/%s?evals=false&lifetimes=false",
+             g->game_id);
+    int code = lichess_get(path, body, sizeof body);
+    if (code != 200 || !body[0]) {
+        LOGW("[%s] PGN export: HTTP %d", g->game_id, code);
+        return;
+    }
+    mkdir(g_cfg.pgn_directory, 0755);
+    char fname[300];
+    /* "White vs Black - id.pgn" (upstream default grouping: game) */
+    char white[64] = "White", black[64] = "Black";
+    if (g->my_color == WHITE) {
+        snprintf(white, sizeof white, "%s", g->my_name);
+        snprintf(black, sizeof black, "%s", g->opp_name);
+    } else {
+        snprintf(white, sizeof white, "%s", g->opp_name);
+        snprintf(black, sizeof black, "%s", g->my_name);
+    }
+    for (char *p = white; *p; p++)
+        if (strchr("<>:\"/\\|?*", *p)) *p = '_';
+    for (char *p = black; *p; p++)
+        if (strchr("<>:\"/\\|?*", *p)) *p = '_';
+    snprintf(fname, sizeof fname, "%s/%s vs %s - %s.pgn",
+             g_cfg.pgn_directory, white, black, g->game_id);
+    FILE *f = fopen(fname, "a");
+    if (!f) { LOGW("cannot write PGN '%s'", fname); return; }
+    fprintf(f, "%s\n\n", body);
+    fclose(f);
+    LOGI("[%s] PGN saved to %s", g->game_id, fname);
+}
+
+/* ── chat commands ──────────────────────────────────────────────── */
+
+static void handle_chat(Game *g, JVal *j) {
+    if (!g_cfg.salmon.chat_commands_enabled) return;
+    const char *room = j_gets(j, "room");
+    const char *user = j_gets(j, "username");
+    const char *text = j_gets(j, "text");
+    if (!room || !text || !user) return;
+    if (g_my_username[0] && strcasecmp(user, g_my_username) == 0) return; /* self */
+
+    /* rate guard */
+    long now = now_ms();
+    if (now - g->last_chat_reply_ms < 800) return;
+
+    /* only process commands */
+    if (text[0] != '!') return;
+    char cmd[32] = {0};
+    for (int i = 1; i < 31 && text[i] && !isspace((unsigned char)text[i]); i++)
+        cmd[i - 1] = (char)tolower((unsigned char)text[i]);
+
+    char reply[512];
+    reply[0] = '\0';
+
+    if (strcmp(cmd, "nps") == 0) {
+        if (g->stats_valid && g->st_nps > 0) {
+            snprintf(reply, sizeof reply,
+                     "Last move: %ld nodes in %ld ms ≈ %ld nps (depth %d).",
+                     g->st_nodes, g->st_time, g->st_nps, g->st_depth);
+        } else {
+            snprintf(reply, sizeof reply,
+                     "No search data yet — I'm still warming up (or the game just started).");
+        }
+        post_chat(g, room, reply);
+    } else if (strcmp(cmd, "eval") == 0) {
+        char sc[64];
+        fmt_score(g->st_score, g->st_mate, g->st_mate_in, sc, sizeof sc);
+        int their_pov = -g->st_score;
+        char sc2[64];
+        fmt_score(their_pov, g->st_mate, g->st_mate_in, sc2, sizeof sc2);
+        if (g->stats_valid) {
+            snprintf(reply, sizeof reply,
+                     "My engine's last look (depth %d): %s from your side, %s from mine.",
+                     g->st_depth, sc2, sc);
+        } else {
+            snprintf(reply, sizeof reply, "Haven't searched yet — ask after my first move!");
+        }
+        post_chat(g, room, reply);
+    } else if (strcmp(cmd, "togglehelp") == 0) {
+        g->help_on = !g->help_on;
+        if (g->help_on) {
+            snprintf(reply, sizeof reply,
+                     "Annotations ON! I'll chime in after your moves — blunders, mistakes, brilliances and all. (!togglehelp to hush me.)");
+        } else {
+            snprintf(reply, sizeof reply,
+                     "Annotations off — going quiet. Good luck!");
+        }
+        post_chat(g, room, reply);
+        if (g->help_on) {
+            /* make sure a pre-analysis exists for the current position */
+            if (g->board.side != g->my_color) start_pre_analysis(g);
+        }
+    } else if (strcmp(cmd, "help") == 0 || strcmp(cmd, "commands") == 0) {
+        snprintf(reply, sizeof reply,
+                 "Commands: !nps (my search stats), !eval (engine eval), "
+                 "!togglehelp (blunder/brilliant commentary), !ping, !about.");
+        post_chat(g, room, reply);
+    } else if (strcmp(cmd, "ping") == 0) {
+        snprintf(reply, sizeof reply,
+                 "pong — node '%s' here, %d game(s) running on this machine.",
+                 g_cfg.salmon.node_id, atomic_load(&g_games_active));
+        post_chat(g, room, reply);
+    } else if (strcmp(cmd, "about") == 0) {
+        snprintf(reply, sizeof reply,
+                 "%s %s — C, ZeroMQ-meshed, no NNUE. Powered by SalmonEngine "
+                 "with lichess-bot-compatible config and online books.",
+                 BOT_NAME, BOT_VERSION);
+        post_chat(g, room, reply);
+    }
+    /* (a reply was posted — if one of the branches matched) */
+    if (reply[0]) g->last_chat_reply_ms = now;
+}
+
+/* ── game thread main loop ──────────────────────────────────────── */
+
+void *game_thread(void *arg) {
+    GameCtx *gc = (GameCtx *)arg;
+    atomic_fetch_add(&g_games_active, 1);
+
+    Game g;
+    memset(&g, 0, sizeof g);
+    g.ctx = gc;
+    snprintf(g.game_id, sizeof g.game_id, "%s", gc->game_id);
+    g.help_on = g_cfg.salmon.annotate_default;
+    g.started_ms = now_ms();
+    g.last_state_ms = now_ms();
+
+    /* engine */
+    g.eng = engine_spawn();
+    if (!g.eng) {
+        LOGE("[%s] no engine — bailing", g.game_id);
+        atomic_fetch_sub(&g_games_active, 1);
+        atomic_store(&gc->done, true);
+        return NULL;
+    }
+
+    /* game stream with reconnect */
+    char path[96];
+    snprintf(path, sizeof path, "/api/bot/game/stream/%s", g.game_id);
+    int attempts = 0;
+    for (;;) {
+        g.hs = lichess_stream_open(path);
+        if (g.hs) break;
+        if (++attempts > 5 || atomic_load(&gc->stop)) {
+            LOGE("[%s] cannot open game stream", g.game_id);
+            engine_destroy(g.eng);
+            atomic_fetch_sub(&g_games_active, 1);
+            atomic_store(&gc->done, true);
+            return NULL;
+        }
+        msleep(2000);
+    }
+
+    char line[65536];
+    int  reconnects = 0;
+
+    while (!atomic_load(&gc->stop) && !g.over) {
+        int n = http_stream_getline(g.hs, line, sizeof line, 200);
+        if (n == 0) {
+            /* idle tick: drain async engine output, run activity timers */
+            if (g.eng) drain_engine(&g);
+            check_activity_timers(&g);
+            check_correspondence_disconnect(&g);
+            continue;
+        }
+        if (n < 0) {
+            /* stream died: game over closes the stream too */
+            if (++reconnects > 10) break;
+            http_stream_close(g.hs);
+            g.hs = NULL;
+            msleep(2000);
+            g.hs = lichess_stream_open(path);
+            if (!g.hs) continue;
+            continue;
+        }
+        if (!line[0]) continue;
+
+        JVal *j = json_parse(line);
+        if (!j) { LOGW("[%s] bad stream line: %.60s", g.game_id, line); continue; }
+        const char *t = j_gets(j, "type");
+        if (strcmp(t ? t : "", "gameFull") == 0) {
+            if (g.greeted || g.current_ply > 0) {
+                /* reconnect: just resync via state */
+                JVal *state = j_get(j, "state");
+                if (state) {
+                    g.current_ply = 0;
+                    g.submitted_plies = 0;
+                    g.moves_uci[0] = '\0';
+                    handle_game_state(&g, state);
+                }
+            } else {
+                handle_game_full(&g, j);
+            }
+        } else if (strcmp(t ? t : "", "gameState") == 0) {
+            handle_game_state(&g, j);
+        } else if (strcmp(t ? t : "", "chatLine") == 0) {
+            handle_chat(&g, j);
+        } else if (strcmp(t ? t : "", "opponentGone") == 0) {
+            LOGI("[%s] opponent gone", g.game_id);
+        }
+        json_free(j);
+    }
+
+    /* wind down: goodbye chat (player + spectator, upstream behaviour) */
+    if (strcmp(g.final_status, "aborted") != 0) {
+        char gg[256], gg_spec[256];
+        greet_substitute(g_cfg.greeting.goodbye, g.my_name, g.opp_name,
+                         gg, sizeof gg);
+        greet_substitute(g_cfg.greeting.goodbye_spectators, g.my_name, g.opp_name,
+                         gg_spec, sizeof gg_spec);
+        if (g.greeted) {
+            if (gg[0]) post_chat(&g, "player", gg);
+            if (gg_spec[0]) post_chat(&g, "spectator", gg_spec);
+        }
+        if (g_cfg.salmon.summary_on_finish && g.ever_annotated) {
+            char sum[256];
+            snprintf(sum, sizeof sum,
+                     "My unofficial scoreboard: %d brilliant, %d best, %d excellent, "
+                     "%d inaccuracy, %d mistake, %d blunder. gg!",
+                     g.n_brill, g.n_best, g.n_excel, g.n_inac, g.n_mist, g.n_blund);
+            post_chat(&g, "player", sum);
+        }
+    }
+    save_pgn_record(&g);
+
+    http_stream_close(g.hs);
+    engine_destroy(g.eng);
+    atomic_fetch_sub(&g_games_active, 1);
+    atomic_store(&gc->done, true);
+    LOGI("[%s] game thread done (%s)", g.game_id,
+         g.final_status[0] ? g.final_status : "stream end");
+    return NULL;
+}

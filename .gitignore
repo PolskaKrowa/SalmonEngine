@@ -23,3 +23,5 @@ config.log
 config.status
 engine
 tuna
+salmonbot
+config.yml

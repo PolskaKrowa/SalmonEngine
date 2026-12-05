@@ -59,9 +59,16 @@ challenge:
   concurrency: 2                   # account-wide game cap (split across nodes)
 salmon:
   node_id: alpha                   # beta on machine 2 — LOWER id leads
+  peer_id: beta                   # the OTHER machine's node_id (fencing)
   mesh_listen: "tcp://0.0.0.0:5555"
   mesh_peer:   "tcp://beta.lan:5555"
 ```
+
+Set `peer_id` on **both** machines (A: `node_id: alpha`/`peer_id: beta`,
+B: `node_id: beta`/`peer_id: alpha`).  It enables split-brain fencing: the
+higher `node_id` never self-elects leader while `mesh_peer` is configured,
+so even with the mesh completely down the two machines cannot fight over the
+account's event stream (see *Mesh troubleshooting* below).
 
 Token scopes: `bot:play`, `challenge:accept`, `challenge:decline`.  The
 account must be upgraded to a bot account once — run
@@ -70,7 +77,8 @@ account must be upgraded to a bot account once — run
 
 Run: `./salmonbot` (from the directory holding `config.yml`;
 `./salmonbot --config FILE` to relocate it, `./salmonbot --check-config`
-to dump the parsed settings and exit).
+to dump the parsed settings and exit, `./salmonbot --mesh-probe` to test TCP
+reachability of `mesh_peer` from this machine and exit).
 
 ### lichess-bot-compatible sections (same keys, same semantics)
 
@@ -173,17 +181,67 @@ blunder; matching the pre-analysis best move = best; best move **and** (sac
 or saving-move context) = brilliant.  At game end the bot posts a short tally
 if coaching was on.
 
+## Mesh troubleshooting
+
+Both nodes print `leadership: I am the leader now` and the event stream
+loops `open → dropped → reconnect`?  That is the split-brain signature: the
+two machines cannot see each other's heartbeats, so both self-elect and then
+fight over the same account's event stream (Lichess allows one stream per
+account and kills the older one on each reconnect).
+
+1. **Prove which direction is broken** — on each machine run
+
+   ```
+   ./salmonbot --mesh-probe
+   ```
+
+   It TCP-connects to this machine's `salmon.mesh_peer` and says exactly:
+   - `TCP connect OK` — network fine; look at configs/node ids next.
+   - `REFUSED` — the peer machine is up but nothing listens: salmonbot is
+     not running there, or its `mesh_listen` port differs.
+   - `TIMED OUT` — packets dropped: firewall / security group / NAT, or the
+     peer is down.  Note the peer's ROUTER must be reachable from here AND
+     our ROUTER from there — test on BOTH machines.
+   - DNS failure — the hostname in `mesh_peer` does not resolve.
+
+   The running bot performs the same probe automatically at startup and
+   every 15 s while the peer is unseen, so the log (`mesh: no heartbeats
+   from peer — ...`) names the failure mode without any manual run.
+
+2. **Config cross-check** — A's `mesh_peer` must be B's `mesh_listen`
+   address and vice versa (`0.0.0.0` may appear in `mesh_listen`, never in
+   `mesh_peer`); `node_id` must be unique per machine (`alpha`/`beta`).
+   A heartbeat arriving with *our own* `node_id` is flagged as a config
+   error (duplicate ids or `mesh_peer` pointing back at ourselves).
+
+3. **Fence the account while you fix the network** — set `peer_id` on both
+   machines (A: `peer_id: beta`, B: `peer_id: alpha`).  The higher node then
+   never self-elects while `mesh_peer` is set, so a broken mesh degrades to
+   "the lower node serves the whole account" with no event-stream war.
+   Cost: while the mesh is down the higher node idles even if the lower
+   node is dead — acceptable while repairing, and the log says so
+   (`mesh: fenced ... staying follower`).
+
 ## Engineering notes
 
-- **ZeroMQ protocol** (JSON over ROUTER/DEALER): `hb` (5 s heartbeats with
+- **ZeroMQ protocol** (JSON over ROUTER/DEALER): `hb` heartbeats (first one
+  sent immediately at boot, then one every `hb_interval_ms` = 5 s with
   load + capacity), `assign`/`ack`/`nack` for game partitioning, `bye` for
   clean shutdown.  Leader election = lowest live `node_id`; 15 s peer
   timeout triggers failover; the loser steps down on the next heartbeat.
-  Mesh health is now logged explicitly: `mesh: peer 'X' is reachable`
-  on the first heartbeat, a warning when a peer goes silent, a 60 s status
-  line (`peer alive, load, who leads`), and a `no heartbeat from any peer
-  after 20s` warning when the mesh never comes up — check mesh_listen /
-  mesh_peer / firewall when you see it.
+  With `salmon.peer_id` set, the higher node is *fenced*: it never
+  self-elects while the mesh is configured, so a dead mesh degrades to
+  "lowest node serves the whole account" instead of two nodes fighting
+  over the account's event stream.
+- **Mesh observability** (v2.0.2): a raw-TCP probe of `mesh_peer`
+  (no ZeroMQ involved) runs at startup, then every 15 s while the peer is
+  unseen, and the log states the exact failure mode — `REFUSED` (peer up,
+  wrong port / salmonbot not running there), `TIMED OUT` (firewall/NAT/
+  peer down), DNS failure, or `TCP OK but no heartbeat` (peer's outbound
+  to us blocked or wrong node_id — a heartbeat carrying our own node_id is
+  flagged loudly as a duplicate-config bug).  The 60 s status line reports
+  heartbeat/message counters.  `--mesh-probe` runs the same test from the
+  command line for deployment checks.
 - **Lichess wire format** matched to the official spec: the event stream
   is `GET /api/stream/event` (v2.0.1 — the previously used
   `/api/bot/account/stream` does not exist upstream and 404s), online-bot

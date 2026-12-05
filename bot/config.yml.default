@@ -159,6 +159,10 @@ matchmaking:
 # ── SalmonBot extensions (ignored by upstream lichess-bot) ─────────
 salmon:
   node_id: alpha                   # Unique per machine; lowest id = leader
+  peer_id: beta                   # The OTHER machine's node_id — set it on
+                                   # both machines: it fences split-brain (a
+                                   # broken mesh can no longer make both nodes
+                                   # open the same account's event stream)
   mesh_listen: "tcp://0.0.0.0:5555" # This machine's ZeroMQ ROUTER bind
   mesh_peer: ""                    # The other machine's bind, e.g.
                                    # tcp://beta.lan:5555 ("" = run solo)

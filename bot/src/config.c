@@ -401,6 +401,7 @@ static void load_matchmaking(MatchmakingCfg *m, const YNode *n) {
 static void load_salmon(SalmonCfg *s, const YNode *n) {
     if (!n) return;
     sset(s->node_id, sizeof s->node_id, n, "node_id", s->node_id);
+    sset(s->peer_id, sizeof s->peer_id, n, "peer_id", s->peer_id);
     sset(s->mesh_listen, sizeof s->mesh_listen, n, "mesh_listen", s->mesh_listen);
     sset(s->mesh_peer, sizeof s->mesh_peer, n, "mesh_peer", s->mesh_peer);
     if (s->mesh_listen[0] == '\0') s->partition = false;
@@ -494,6 +495,14 @@ bool cfg_load(const char *path, char *err, size_t errcap) {
 
     if (!g_cfg.token[0]) {
         snprintf(err, errcap, "no token configured (token: ... in config.yml)");
+        return false;
+    }
+    if (g_cfg.salmon.peer_id[0] &&
+        strcmp(g_cfg.salmon.peer_id, g_cfg.salmon.node_id) == 0) {
+        snprintf(err, errcap,
+                 "salmon.peer_id ('%s') must be the OTHER machine's node_id, "
+                 "not this one's — fix one of the two configs",
+                 g_cfg.salmon.node_id);
         return false;
     }
     if (g_cfg.engine.go_commands.movetime > 0 && g_cfg.engine.go_commands.movetime < 1)

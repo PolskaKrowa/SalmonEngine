@@ -114,6 +114,7 @@ pgn_directory: "pgns"
 
 salmon:
   node_id: alpha
+  peer_id: beta
   mesh_listen: "tcp://127.0.0.1:5551"
   mesh_peer: "tcp://127.0.0.1:5552"
   partition: true
@@ -127,7 +128,7 @@ salmon:
   analysis_depth: 10
   analysis_movetime_ms: 400
 EOF
-sed -e 's/node_id: alpha/node_id: beta/' \
+sed -e 's/node_id: alpha/node_id: beta/' -e 's/peer_id: beta/peer_id: alpha/' \
     -e 's/tokenA/tokenB/' \
     -e 's/mesh_listen: "tcp:\/\/127.0.0.1:5551"/mesh_listen: "tcp:\/\/127.0.0.1:5552"/' \
     -e 's/mesh_peer: "tcp:\/\/127.0.0.1:5552"/mesh_peer: "tcp:\/\/127.0.0.1:5551"/' \

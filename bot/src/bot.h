@@ -37,7 +37,7 @@
 #include "types.h"
 
 #define BOT_NAME    "SalmonBot"
-#define BOT_VERSION "2.0.1"
+#define BOT_VERSION "2.0.2"
 
 /* ── configuration (config.yml, lichess-bot schema) ──────────────── */
 
@@ -151,6 +151,8 @@ typedef struct {
 typedef struct {
     char node_id[64];
     char mesh_listen[128], mesh_peer[128];
+    char peer_id[64];               /* expected node_id of the OTHER machine;
+                                       enables split-brain fencing when set */
     bool partition;
     int  max_games_per_node;
     int  hb_interval_ms, peer_timeout_ms;
@@ -427,6 +429,8 @@ typedef struct {
     char           peer_id[64];
     _Atomic bool   peer_knows_us;
     _Atomic double peer_last_seen;
+    long           hb_sent;        /* main-thread only: heartbeats we sent */
+    long           msg_recv;      /* main-thread only: mesh messages we got */
 } MeshState;
 
 extern MeshState g_mesh;
@@ -448,9 +452,18 @@ typedef struct { char t; char game[16]; } MeshInbox;
 int   mesh_drain_inbox(MeshInbox *out, int max);
 int   mesh_peer_load(void);
 int   mesh_peer_max(void);
-/* Leader status (recomputed on each heartbeat / timeout). */
+/* Leader status (recomputed on each heartbeat / timeout).
+ * With salmon.peer_id configured, the lowest node_id wins even during a
+ * network split (fencing: the higher node stays follower so two nodes can
+ * never both open the shared account's event stream on lichess). */
 bool  mesh_i_am_leader(void);
 bool  mesh_peer_available(void);
+
+/* Raw TCP reachability check of salmon.mesh_peer (no ZeroMQ involved).
+ * Returns: 0 reachable, 1 refused, 2 timeout/no route, 3 DNS failure,
+ * 4 probe not applicable (ipc:// etc.), -1 bad address.  `desc` receives a
+ * short human-readable result; `resolved` the addrinfo presentation. */
+int   mesh_probe_peer(char *desc, size_t cap, char *resolved, size_t rcap);
 
 /* ── game.c — one thread per game ────────────────────────────────── */
 

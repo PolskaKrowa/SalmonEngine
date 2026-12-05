@@ -19,8 +19,14 @@
  *
  * All mesh calls happen on the main thread only.
  */
+#define _GNU_SOURCE               /* getaddrinfo, socket, inet_ntop (c11) */
 #include "bot.h"
 #include "zmqdecl.h"
+#include <sys/socket.h>
+#include <netdb.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <arpa/inet.h>
 
 MeshState g_mesh;
 
@@ -43,6 +49,16 @@ bool mesh_peer_available(void) {
 
 bool mesh_i_am_leader(void) {
     if (!g_cfg.salmon.mesh_peer[0]) return true;              /* solo node */
+    /* Split-brain fencing: when the expected peer id is configured and we
+     * are the "greater" node, we NEVER self-elect — even if the peer is
+     * unseen (network split).  Otherwise a split makes both nodes leader,
+     * both open the shared account's event stream, and lichess kills the
+     * older stream on each reconnect: the open/dropped/open war.  With
+     * fencing the lowest node_id always owns the event stream; the mesh
+     * being down costs game partitioning, not the account. */
+    if (g_cfg.salmon.peer_id[0] &&
+        strcmp(g_cfg.salmon.node_id, g_cfg.salmon.peer_id) > 0)
+        return false;
     if (!mesh_peer_available()) return true;           /* peer dead */
     return strcmp(g_cfg.salmon.node_id, g_mesh.peer_id) < 0;  /* lowest id leads */
 }
@@ -143,7 +159,7 @@ void mesh_send_hb(void) {
              atomic_load(&g_games_active),
              g_cfg.salmon.max_games_per_node,
              mesh_i_am_leader() ? "true" : "false");
-    dealer_send_json(j);
+    if (dealer_send_json(j)) g_mesh.hb_sent++;
 }
 
 int mesh_drain_inbox(MeshInbox *out, int max) {
@@ -152,6 +168,103 @@ int mesh_drain_inbox(MeshInbox *out, int max) {
         out[n++] = g_inbox[--g_inbox_n];
     }
     return n;
+}
+
+/* ── raw TCP probe of mesh_peer (deployment diagnostics) ───────────── */
+
+/* parse "tcp://host:port" (ipv6 [..]:port allowed); out host/port */
+static bool parse_tcp_endpoint(const char *ep, char *host, size_t hcap,
+                                char *port, size_t pcap) {
+    if (strncmp(ep, "tcp://", 6) != 0) return false;
+    const char *p = ep + 6;
+    const char *colon = strrchr(p, ':');
+    if (!colon || (size_t)(colon - p) >= hcap || strlen(colon + 1) >= pcap)
+        return false;
+    if (*p == '[' && colon > p && colon[-1] == ']') {   /* [v6]:port */
+        size_t n = (size_t)(colon - 1 - (p + 1));
+        if (n >= hcap) return false;
+        memcpy(host, p + 1, n); host[n] = '\0';
+    } else {
+        size_t n = (size_t)(colon - p);
+        memcpy(host, p, n); host[n] = '\0';
+    }
+    snprintf(port, pcap, "%s", colon + 1);
+    return *host && *port;
+}
+
+int mesh_probe_peer(char *desc, size_t cap, char *resolved, size_t rcap) {
+    char host[192], port[16];
+    if (!g_cfg.salmon.mesh_peer[0]) {
+        if (desc) snprintf(desc, cap, "no mesh_peer configured (solo node)");
+        return -1;
+    }
+    if (resolved) resolved[0] = '\0';
+    if (!parse_tcp_endpoint(g_cfg.salmon.mesh_peer, host, sizeof host,
+                            port, sizeof port)) {
+        if (desc) snprintf(desc, cap, "mesh_peer '%s' is not tcp://host:port",
+                           g_cfg.salmon.mesh_peer);
+        return -1;
+    }
+
+    struct addrinfo hints = {0};
+    hints.ai_family   = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo *ai = NULL;
+    int rc = getaddrinfo(host, port, &hints, &ai);
+    if (rc != 0) {
+        if (desc) snprintf(desc, cap, "DNS: cannot resolve '%s' (%s)", host,
+                           gai_strerror(rc));
+        return 3;
+    }
+    struct addrinfo *a;
+    char addrbuf[64] = "?";
+    int status = 2;
+    for (a = ai; a; a = a->ai_next) {
+        void *addr;
+        if (a->ai_family == AF_INET)      addr = &((struct sockaddr_in *)a->ai_addr)->sin_addr;
+        else                              addr = &((struct sockaddr_in6 *)a->ai_addr)->sin6_addr;
+        char pres[64];
+        if (!inet_ntop(a->ai_family, addr, pres, sizeof pres)) continue;
+        snprintf(addrbuf, sizeof addrbuf, "%s:%s", pres, port);
+
+        int fd = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
+        if (fd < 0) continue;
+        fcntl(fd, F_SETFL, O_NONBLOCK);
+        connect(fd, a->ai_addr, a->ai_addrlen);
+        struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
+        int pr = poll(&pfd, 1, 3000);
+        if (pr > 0) {
+            int soerr = 0; socklen_t l = sizeof soerr;
+            getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &l);
+            if (soerr == 0) { close(fd); status = 0; break; }
+            if (soerr == ECONNREFUSED) status = 1;
+        }
+        close(fd);
+        if (pr == 0) status = 2;      /* timeout: silent drop, likely firewall */
+    }
+    if (resolved) snprintf(resolved, rcap, "%s", addrbuf);
+    freeaddrinfo(ai);
+
+    if (desc) {
+        switch (status) {
+        case 0:  snprintf(desc, cap, "TCP connect to %s OK", addrbuf); break;
+        case 1:  snprintf(desc, cap,
+                          "TCP connect to %s REFUSED — the peer machine is up "
+                          "but nothing listens on that port: is salmonbot "
+                          "running there, and is its mesh_listen port right?",
+                          addrbuf);
+                 break;
+        case 2:  snprintf(desc, cap,
+                          "TCP connect to %s TIMED OUT — packets are dropped "
+                          "(firewall/security group/NAT) or the peer is down; "
+                          "the peer's ROUTER must be reachable from THIS "
+                          "machine in both directions", addrbuf);
+                 break;
+        case 3:  snprintf(desc, cap, "DNS failure for '%s'", host); break;
+        default: snprintf(desc, cap, "probe failed (%s)", addrbuf); break;
+        }
+    }
+    return status;
 }
 
 /* ── message handling ─────────────────────────────────────────────── */
@@ -166,6 +279,15 @@ static void handle_msg(const char *payload) {
     if (strcmp(t, "hb") == 0) {
         const char *id = j_gets(j, "id");
         if (id && *id) {
+            if (strcmp(id, g_cfg.salmon.node_id) == 0)
+                LOGE("mesh: received a heartbeat carrying MY OWN node_id '%s' "
+                     "— either both machines use the same node_id (make them "
+                     "unique per machine) or mesh_peer points back at this "
+                     "machine (point it at the OTHER machine's mesh_listen)", id);
+            if (g_cfg.salmon.peer_id[0] && strcmp(g_cfg.salmon.peer_id, id) != 0)
+                LOGW("mesh: peer announced id '%s' but salmon.peer_id is '%s' "
+                     "— one of the two configs is wrong (peer_id should equal "
+                     "the other machine's node_id)", id, g_cfg.salmon.peer_id);
             if (g_mesh.peer_id[0] && strcmp(g_mesh.peer_id, id) != 0)
                 LOGW("mesh: peer id changed %s -> %s", g_mesh.peer_id, id);
             snprintf(g_mesh.peer_id, sizeof g_mesh.peer_id, "%s", id);
@@ -175,6 +297,7 @@ static void handle_msg(const char *payload) {
         atomic_store(&g_mesh.peer_last_seen, now_monotonic());
         atomic_store(&g_mesh.peer_alive, true);
         atomic_store(&g_mesh.peer_knows_us, true);
+        g_mesh.msg_recv++;
     } else if (strcmp(t, "assign") == 0) {
         const char *g = j_gets(j, "g");
         if (g && g_assign_cb) g_assign_cb(g);

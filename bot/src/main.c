@@ -733,6 +733,8 @@ int main(int argc, char **argv) {
             do_upgrade = true;
         else if (!strcmp(argv[i], "--help")) {
             printf("usage: salmonbot [--config config.yml] [--upgrade/-u]\n"
+                   "       salmonbot --mesh-probe  [-c config.yml]   test TCP reachability\n"
+                   "                                 of salmon.mesh_peer, then exit\n"
                    "  lichess-bot-compatible config (see config.yml.default)\n");
             return 0;
         }
@@ -742,6 +744,29 @@ int main(int argc, char **argv) {
     if (!cfg_load(cfg_path, err, sizeof err)) {
         fprintf(stderr, "%s\n", err);
         return 1;
+    }
+
+    /* --mesh-probe: TCP-connect the configured mesh_peer, print a verdict,
+     * exit — run it on BOTH machines to test both directions */
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--mesh-probe") || !strcmp(argv[i], "-p")) {
+            char desc[512], res[64];
+            int st = mesh_probe_peer(desc, sizeof desc, res, sizeof res);
+            printf("mesh-peer probe\n");
+            printf("  mesh_peer: %s\n", g_cfg.salmon.mesh_peer[0] ? g_cfg.salmon.mesh_peer
+                   : "(not set — solo node)");
+            printf("  resolved:  %s\n", res[0] ? res : "(n/a)");
+            printf("  result:    %s\n", desc);
+            if (st == 0)
+                printf("  PASS — the peer's ROUTER port is reachable from here;\n"
+                       "  if heartbeats still don't flow, run this on the OTHER\n"
+                       "  machine too and check its mesh_listen port matches\n");
+            else
+                printf("  FAIL — fix this before expecting mesh heartbeats;\n"
+                       "  run this same command on the other machine and verify\n"
+                       "  the firewall opens the port in BOTH directions\n");
+            return st == 0 ? 0 : 1;
+        }
     }
 
     /* --check-config: parse, print the resolved settings, exit */
@@ -811,9 +836,11 @@ int main(int argc, char **argv) {
                    g_cfg.matchmaking.opponent_max_rating,
                    g_cfg.matchmaking.opponent_rating_difference,
                    g_cfg.matchmaking.challenge_mode);
-            printf("  salmon node=%s listen=%s peer=%s partition=%d max/node=%d\n",
+            printf("  salmon node=%s listen=%s peer=%s peer_id=%s partition=%d max/node=%d\n",
                    g_cfg.salmon.node_id, g_cfg.salmon.mesh_listen,
-                   g_cfg.salmon.mesh_peer, g_cfg.salmon.partition,
+                   g_cfg.salmon.mesh_peer,
+                   g_cfg.salmon.peer_id[0] ? g_cfg.salmon.peer_id : "(none)",
+                   g_cfg.salmon.partition,
                    g_cfg.salmon.max_games_per_node);
             printf("  pgn_directory=%s\n", g_cfg.pgn_directory[0] ? g_cfg.pgn_directory : "(none)");
             return 0;
@@ -836,6 +863,18 @@ int main(int argc, char **argv) {
              g_cfg.salmon.mesh_listen[0] ? g_cfg.salmon.mesh_listen : "(none)",
              g_cfg.salmon.mesh_peer,
              g_cfg.salmon.partition ? "on" : "off");
+    {
+        char desc[512];
+        mesh_probe_peer(desc, sizeof desc, NULL, 0);
+        if (g_cfg.salmon.mesh_peer[0])
+            LOGI("mesh: peer probe: %s", desc);
+    }
+    if (g_cfg.salmon.mesh_peer[0] && g_cfg.salmon.peer_id[0] &&
+        strcmp(g_cfg.salmon.node_id, g_cfg.salmon.peer_id) > 0)
+        LOGI("mesh: fencing active — node '%s' outranks us, so we never "
+             "self-elect leader while mesh_peer is set (protects the shared "
+             "account's event stream from a split-brain war)",
+             g_cfg.salmon.peer_id);
 
     bool is_bot = false, auth_rejected = false;
     if (!fetch_my_profile(&is_bot, &auth_rejected)) {
@@ -865,6 +904,7 @@ int main(int argc, char **argv) {
     }
     game_set_done_cb(on_game_done);
     mesh_set_assign_cb(on_mesh_assign);
+    mesh_send_hb();           /* first heartbeat immediately: one RTT to elect */
 
     /* rejoin games that are already running on the account (startup HA) */
     scan_ongoing_games();
@@ -876,6 +916,8 @@ int main(int argc, char **argv) {
     bool peer_was_avail = false;
     bool warned_no_peer = false;
     long last_mesh_log = now_ms();
+    long last_probe = 0, last_probe_log = 0;
+    int  probe_status = 42;      /* last probe status, for throttling */
 
     /* main loop */
     for (;;) {
@@ -904,19 +946,54 @@ int main(int argc, char **argv) {
                      g_mesh.peer_id, g_cfg.salmon.peer_timeout_ms);
             peer_was_avail = avail;
 
+            /* while the peer is unseen, keep probing its ROUTER port so the
+             * log says WHY (refused / timeout / dns) instead of silence */
+            if (!avail && now_ms() - last_probe > 15000) {
+                last_probe = now_ms();
+                char desc[512];
+                int st = mesh_probe_peer(desc, sizeof desc, NULL, 0);
+                if (st != probe_status || now_ms() - last_probe_log > 60000) {
+                    LOGW("mesh: no heartbeats from peer — %s", desc);
+                    probe_status = st;
+                    last_probe_log = now_ms();
+                }
+                if (st == 0 && g_mesh.msg_recv == 0 && g_mesh.hb_sent > 1) {
+                    /* TCP fine but no ZeroMQ hb: peer's salmonbot likely isn't
+                     * running, or its heartbeats can't reach OUR router */
+                    LOGW("mesh: peer port answers TCP but no ZeroMQ heartbeat "
+                         "yet (sent %ld) — the peer may run salmonbot with a "
+                         "different mesh_listen, or its outbound to us is "
+                         "blocked; verify BOTH machines's configs",
+                         g_mesh.hb_sent);
+                }
+            }
+
             if (!avail && !warned_no_peer && !g_mesh.peer_id[0] &&
                 now_ms() - boot > 20000) {
-                LOGW("mesh: no heartbeat from any peer after 20s — check "
-                     "mesh_listen/mesh_peer addresses, firewall and that both "
-                     "nodes are running");
+                LOGW("mesh: no heartbeat from any peer after 20s.  With the mesh "
+                     "broken BOTH nodes self-elect leader and then fight over the "
+                     "same account's event stream (open/dropped loop).  Set "
+                     "salmon.peer_id on both machines for deterministic "
+                     "fencing (lowest node_id always leads), and fix the "
+                     "mesh_peer/mesh_listen addresses or firewall");
                 warned_no_peer = true;
             }
             if (now_ms() - last_mesh_log > 60000) {
                 last_mesh_log = now_ms();
                 if (avail)
-                    LOGI("mesh: peer '%s' alive (load %d/%d) — %s",
+                    LOGI("mesh: peer '%s' alive (load %d/%d, hbs sent %ld, "
+                         "msgs recv %ld) — %s",
                          g_mesh.peer_id, mesh_peer_load(), mesh_peer_max(),
+                         g_mesh.hb_sent, g_mesh.msg_recv,
                          mesh_i_am_leader() ? "I am leader" : "peer is leader");
+                else if (g_cfg.salmon.peer_id[0] &&
+                         strcmp(g_cfg.salmon.node_id, g_cfg.salmon.peer_id) > 0)
+                    LOGI("mesh: fenced (node '%s' outranks us, mesh down) — "
+                         "staying follower; hbs sent %ld",
+                         g_cfg.salmon.peer_id, g_mesh.hb_sent);
+                else
+                    LOGI("mesh: peer unseen; I lead the account solo "
+                         "(no partitioning) — hbs sent %ld", g_mesh.hb_sent);
             }
         }
 

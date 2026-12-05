@@ -37,7 +37,7 @@
 #include "types.h"
 
 #define BOT_NAME    "SalmonBot"
-#define BOT_VERSION "2.0.2"
+#define BOT_VERSION "2.0.3"
 
 /* ── configuration (config.yml, lichess-bot schema) ──────────────── */
 

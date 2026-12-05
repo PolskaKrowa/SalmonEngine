@@ -28,10 +28,14 @@ static JVal *book_get_json(const char *url, const char *token) {
     for (int t = 0; t < tries; t++) {
         code = http_get_url(url, token, body, sizeof body, BOOK_TIMEOUT_MS);
         if (code == 200) break;
+        if (code == -1) break;   /* malformed URL / spawn failure: no retry */
         msleep(500);
     }
     if (code != 200) {
-        LOGW("online book: HTTP %d from %.80s", code, url);
+        if (code == -1)
+            LOGW("online book: no response from %.80s (URL/network failure)", url);
+        else
+            LOGW("online book: HTTP %d from %.80s", code, url);
         return NULL;
     }
     JVal *j = json_parse(body);

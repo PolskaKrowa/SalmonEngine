@@ -36,12 +36,30 @@ static const char *user_agent(char *buf, size_t cap) {
     return buf;
 }
 
+/* A URL we are willing to hand to curl: needs an http(s) scheme and a
+ * non-empty host.  Path-only URLs ("/cdb.php?...") make the curl CLI
+ * print "curl: (3) URL rejected: No host part in the URL" straight to
+ * the console — so refuse them before spawning a child. */
+static bool url_wellformed(const char *url) {
+    if (!url) return false;
+    const char *h = NULL;
+    if (!strncasecmp(url, "http://", 7))       h = url + 7;
+    else if (!strncasecmp(url, "https://", 8)) h = url + 8;
+    else return false;
+    return h[0] && h[0] != '/' && h[0] != '?';
+}
+
 int http_request(const char *method, const char *url, const char *token,
                  char *const *form_fields, char *resp_body, size_t resp_cap,
                  int total_timeout_ms) {
-    /* argv: curl -sS -X METHOD -H auth [--data-urlencode k=v]...
-     *       -w '\n__HTTP__%{http_code}' --max-time T URL */
-    int n = 4 + 1;   /* curl -sS -X method url */
+    if (!url_wellformed(url)) return -1;      /* caller logs the failure */
+
+    /* argv: curl -s -X METHOD -H auth [--data-urlencode k=v]...
+     *       -w '\n__HTTP__%{http_code}' --max-time T URL
+     * (-s only, NOT -sS: with -S the curl CLI would write transport
+     * errors to stderr, which leaks onto our console; the HTTP code
+     * plus the callers' WARN lines give us the same information) */
+    int n = 4 + 1;   /* curl -s -X method url */
     if (token && *token) n += 2;
     if (form_fields) {
         for (int i = 0; form_fields[i]; i++) n += 2;
@@ -55,7 +73,7 @@ int http_request(const char *method, const char *url, const char *token,
     char *argv[64];
     int   ai = 0;
     argv[ai++] = (char *)"curl";
-    argv[ai++] = (char *)"-sS";
+    argv[ai++] = (char *)"-s";
     argv[ai++] = (char *)"-A";
     argv[ai++] = ua;
     argv[ai++] = (char *)"-X";
@@ -132,6 +150,10 @@ int http_request(const char *method, const char *url, const char *token,
 /* ── long-lived streams ──────────────────────────────────────────── */
 
 HttpStream *http_stream_open(const char *url, const char *token) {
+    if (!url_wellformed(url)) {
+        LOGW("http: refusing to stream malformed URL '%.80s' (no scheme/host)", url);
+        return NULL;
+    }
     char authhdr[512], ua[96];   /* stack: valid across fork() */
     snprintf(authhdr, sizeof authhdr, "Authorization: Bearer %s", token ? token : "");
     user_agent(ua, sizeof ua);
@@ -143,7 +165,7 @@ HttpStream *http_stream_open(const char *url, const char *token) {
     char *argv[16];
     int   ai = 0;
     argv[ai++] = (char *)"curl";
-    argv[ai++] = (char *)"-sS";
+    argv[ai++] = (char *)"-s";
     argv[ai++] = (char *)"-N";               /* no buffering */
     argv[ai++] = (char *)"-A";
     argv[ai++] = ua;

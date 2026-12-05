@@ -15,7 +15,14 @@ char g_my_username[64];
 static void sset(char *dst, size_t cap, const YNode *n, const char *key,
                  const char *dflt) {
     const char *v = y_gets(n, key);
-    snprintf(dst, cap, "%s", v ? v : dflt);
+    if (v) { snprintf(dst, cap, "%s", v); return; }
+    /* Callers that pass the field itself as dflt mean "keep the current
+     * value" (the compiled-in default).  snprintf(dst, cap, "%s", dst) is
+     * undefined and wipes the buffer on glibc — an absent key must leave
+     * dst untouched, or every default in an existing section is erased. */
+    if (dflt && dflt >= dst && dflt < dst + cap)
+        return;
+    snprintf(dst, cap, "%s", dflt ? dflt : "");
 }
 
 static int iget(const YNode *n, const char *key, int dflt) {
@@ -425,6 +432,28 @@ static void load_salmon(SalmonCfg *s, const YNode *n) {
     s->summary_on_finish = y_getb(n, "summary_on_finish", s->summary_on_finish);
 }
 
+/* online-book endpoint repair: strip a trailing '/', fall back to the
+ * built-in host when explicitly emptied, and add http:// when the scheme
+ * is missing.  books.c concatenates base + "/cdb.php" etc., so a
+ * host-less base produces "/cdb.php?..." which curl rejects with
+ * "No host part in the URL" — this keeps that from ever escaping. */
+static void normalize_base(char *base, size_t cap, const char *key,
+                            const char *dflt) {
+    size_t l = strlen(base);
+    while (l > 0 && base[l-1] == '/') base[--l] = '\0';
+    if (l == 0) {
+        snprintf(base, cap, "%s", dflt);
+        LOGW("salmon.%s is empty in config.yml — using default %s", key, dflt);
+        return;
+    }
+    if (!strstr(base, "://")) {
+        char tmp[192];
+        snprintf(tmp, sizeof tmp, "http://%s", base);
+        snprintf(base, cap, "%s", tmp);
+        LOGW("salmon.%s has no scheme — repaired to %s", key, base);
+    }
+}
+
 /* main entry -------------------------------------------------------------- */
 
 bool cfg_load(const char *path, char *err, size_t errcap) {
@@ -484,6 +513,20 @@ bool cfg_load(const char *path, char *err, size_t errcap) {
 
     load_matchmaking(&g_cfg.matchmaking, y_get(root, "matchmaking"));
     load_salmon(&g_cfg.salmon, y_get(root, "salmon"));
+
+    /* repair/derive the online-book endpoints (no-ops when already healthy;
+     * defaults() pre-filled them, so this only fires on odd YAML values) */
+    {
+        SalmonCfg *s = &g_cfg.salmon;
+        normalize_base(s->chessdb_base,    sizeof s->chessdb_base,
+                       "chessdb_base",    "https://www.chessdb.cn");
+        normalize_base(s->tablebase_base, sizeof s->tablebase_base,
+                       "tablebase_base",  "https://tablebase.lichess.ovh");
+        normalize_base(s->explorer_base,  sizeof s->explorer_base,
+                       "explorer_base",   "https://explorer.lichess.ovh");
+        normalize_base(s->cloud_base,     sizeof s->cloud_base,
+                       "cloud_base",      "https://lichess.org");
+    }
 
     yaml_free(root);
 

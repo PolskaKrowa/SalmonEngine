@@ -842,6 +842,12 @@ int main(int argc, char **argv) {
                    g_cfg.salmon.peer_id[0] ? g_cfg.salmon.peer_id : "(none)",
                    g_cfg.salmon.partition,
                    g_cfg.salmon.max_games_per_node);
+            printf("  salmon endpoints: chessdb=%s\n"
+                   "                  tablebase=%s\n"
+                   "                  explorer=%s\n"
+                   "                  cloud=%s\n",
+                   g_cfg.salmon.chessdb_base, g_cfg.salmon.tablebase_base,
+                   g_cfg.salmon.explorer_base, g_cfg.salmon.cloud_base);
             printf("  pgn_directory=%s\n", g_cfg.pgn_directory[0] ? g_cfg.pgn_directory : "(none)");
             return 0;
         }
@@ -898,6 +904,21 @@ int main(int argc, char **argv) {
     }
 
     cfg_books_init();     /* open polyglot books if configured */
+
+    /* show the resolved online-book endpoints (config repair included) so
+     * a misconfiguration is visible at startup instead of surfacing as
+     * "curl: (3) No host part in the URL" mid-game */
+    {
+        const EngineCfg *e = &g_cfg.engine;
+        if (e->online_moves.chessdb_book.enabled ||
+            e->online_moves.online_egtb.enabled ||
+            e->online_moves.lichess_cloud_analysis.enabled ||
+            e->online_moves.lichess_opening_explorer.enabled) {
+            LOGI("online books: chessdb=%s tablebase=%s explorer=%s cloud=%s",
+                 g_cfg.salmon.chessdb_base, g_cfg.salmon.tablebase_base,
+                 g_cfg.salmon.explorer_base, g_cfg.salmon.cloud_base);
+        }
+    }
 
     if (!mesh_init()) {
         LOGE("mesh init failed — running solo");

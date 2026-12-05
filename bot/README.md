@@ -143,7 +143,9 @@ reachability of `mesh_peer` from this machine and exit).
 `node_id`, `mesh_listen`/`mesh_peer`/`partition`/`max_games_per_node`
 (the mesh), `engine_path` (override when engine.dir/name doesn't resolve),
 `chessdb_base`/`tablebase_base`/`explorer_base`/`cloud_base` (point books at
-mirrors or a local mock), `chat_commands_enabled`,
+mirrors or a local mock; production hosts are **compiled-in defaults**, so
+these keys are optional — unset or empty values are repaired at startup
+and reported with a WARN), `chat_commands_enabled`,
 coaching (`annotate_default`, `analysis_depth`, `analysis_movetime_ms`,
 `accept_draw_when_losing_cp`, `summary_on_finish`), `log_file`,
 `token_file` (secret kept out of the config).
@@ -288,3 +290,23 @@ Latest run: 102 bot moves with zero illegal moves, book sources verified
 blunder/mistake annotations firing, 5 PGNs exported, alpha takes over
 after beta dies.  The online-book URLs were additionally verified live
 against chessdb.cn and tablebase.lichess.ovh.
+
+## Troubleshooting
+
+- **`curl: (3) URL rejected: No host part in the URL` +
+  `online book: HTTP 0 from /cdb.php...`** — a v2.0.2 defect: with a
+  `salmon:` section in config.yml, every string key it *omits* had its
+  compiled-in default erased (undefined `snprintf(dst, "%s", dst)`
+self-assignment in the config loader), so `chessdb_base` could end up
+  empty and the book URL became the host-less `/cdb.php`.  Fixed in
+  v2.0.3 (defaults are kept when keys are absent, explicitly-empty bases
+  are repaired to the production hosts with a WARN, malformed URLs are
+  refused before curl spawns, and curl no longer leaks `curl: (N)` lines
+  onto the console).  Run `./salmonbot --check-config -c config.yml` —
+  the `salmon endpoints:` lines must show real hosts; the startup log
+  prints `online books: chessdb=... tablebase=...` too.
+- **Event stream open/dropped loop** — the account has ONE event stream
+  per token; a second instance (or both mesh nodes thinking they are
+  leader) will fight over it.  Keep `salmon.peer_id` set on both
+  machines (the lower `node_id` fences leadership) and run
+  `./salmonbot --mesh-probe` on both to verify the mesh ports.

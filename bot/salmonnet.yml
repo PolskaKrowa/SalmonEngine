@@ -21,6 +21,15 @@ analysis_depth: 12
 analysis_movetime_ms: 1000
 accept_draw_when_losing_cp: 600
 
+# go command policy (Engine tab): depth caps + per-move time.
+# Per field, the first set (>0) wins: matching time-control rule
+# > game-speed override > global; nothing set = clock-aware auto
+# plus config.yml engine.go_commands (the legacy behaviour).
+go_policy:
+  max_depth: 0        # global depth cap, 0 = none
+  max_movetime_ms: 0  # global move-time cap, 0 = none
+  min_movetime_ms: 0  # global move-time floor, 0 = none
+
 # Authorised workers (empty list would mean open enrolment:
 # any node_id with a valid key proof is accepted).
 workers:

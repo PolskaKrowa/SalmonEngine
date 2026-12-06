@@ -177,6 +177,38 @@ typedef struct {
     int  n_block_list; char block_list[64][64];
 } MatchmakingCfg;
 
+/* ── go-command policy (SalmonCfg; resolved per move in game.c) ──────
+ *
+ * Caps what the bot puts on the `go` line it sends the engine.  Three
+ * levels, most specific first; per field, the first level that has the
+ * field set (> 0) wins, 0 means "inherit the next level down":
+ *   1. a time-control rule matching the game's initial clock
+ *      (base >= min_base_s AND inc >= min_inc_s; the FIRST matching
+ *      rule in the list wins)
+ *   2. the per-game-speed override for this game's speed
+ *   3. the global caps
+ * Nothing set at any level = the legacy behaviour: the clock-aware
+ * budget from game.c plus config.yml's engine.go_commands overrides
+ * (which remain the lowest-priority level).  Depth caps travel to the
+ * engine as `go ... depth N`; the move-time cap only clamps the budget,
+ * it never overrides the clock, so the bot cannot flag itself. */
+#define GO_SPEED_N  5     /* bullet blitz rapid classical correspondence */
+#define GO_TC_RULES 6     /* custom time-control rules                   */
+
+typedef struct {
+    int depth;         /* depth cap; 0 = inherit */
+    int movetime_ms;   /* per-move time cap; 0 = inherit */
+} GoSpeedCfg;
+
+typedef struct {
+    int min_base_s;    /* match when initial base >= this; 0 = any */
+    int min_inc_s;     /* match when increment >= this; 0 = any    */
+    int depth;         /* depth cap; 0 = inherit */
+    int movetime_ms;   /* per-move time cap; 0 = inherit */
+} GoTcCfg;
+
+extern const char *const go_speed_names[GO_SPEED_N];
+
 typedef struct {
     char node_id[64];               /* --node-id / hostname (was salmon:) */
     int  max_games_per_node;
@@ -191,6 +223,13 @@ typedef struct {
     int  analysis_depth, analysis_movetime_ms;
     int  accept_draw_when_losing_cp;
     bool summary_on_finish;
+    /* go-command policy (Engine tab of the master's GUI) */
+    int  go_max_depth;              /* global depth cap; 0 = none */
+    int  go_max_movetime_ms;        /* global move-time cap; 0 = none */
+    int  go_min_movetime_ms;        /* global move-time floor; 0 = none */
+    GoSpeedCfg go_speed[GO_SPEED_N];
+    int  n_go_tc;                   /* used entries of go_tc[] */
+    GoTcCfg go_tc[GO_TC_RULES];
 } SalmonCfg;   /* filled from salmonnet.yml / the GUI / CLI — NOT config.yml */
 
 typedef struct {
@@ -233,6 +272,13 @@ bool cfg_save_yaml(const char *path);
 int  cfg_perf_rating(const char *perf_name);   /* -1 if unknown */
 void cfg_books_init(void);                     /* open polyglot books */
 const char *cfg_engine_path(void);             /* engine.dir/name or salmon override */
+/* Normalise the four external-service base URLs in g_cfg.salmon:
+ * empty -> compiled-in default, missing scheme -> "http://" prefixed,
+ * trailing '/' stripped.  Every writer (salmonnet.yml load, pushed cfg
+ * bundles, the GUI's Engine tab) funnels through this, so a blank field
+ * can never reach the HTTP layer as a path-only URL ("/cdb.php?...")
+ * that curl rejects with "No host part in the URL". */
+void salmon_fix_bases(void);
 
 /* ── util.c ─────────────────────────────────────────────────────── */
 
@@ -362,6 +408,11 @@ int   http_get_url(const char *url, const char *token, char *body, size_t cap,
 void  url_encode(const char *src, char *dst, size_t cap);
 /* append "?k=v&k2=v2..." with values url-encoded to dst */
 void  url_add_params(char *dst, size_t cap, const char *const *pairs);
+/* True when url has an http(s) scheme and a non-empty host — i.e. it is
+ * worth spawning curl for it.  Path-only URLs ("/cdb.php?...") would be
+ * rejected by curl with "No host part in the URL"; callers can use this
+ * to tell a malformed URL from a real network failure before dialling. */
+bool  http_url_ok(const char *url);
 
 /* ── uci.c — engine subprocess management ───────────────────────── */
 
@@ -587,7 +638,8 @@ struct Game {
     bool  is_corr;
     bool  rated;
     char  perf_name[24];
-    long  clock_initial_ms, clock_inc_ms;
+    char  speed_name[16];       /* gameFull "speed": bullet..correspondence */
+    long  clock_initial_ms, clock_inc_ms;   /* gameFull clock: milliseconds */
 
     Board board;
     char  initial_fen[96];     /* "startpos" or a real FEN */

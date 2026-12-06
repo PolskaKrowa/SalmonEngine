@@ -21,12 +21,13 @@
 
 /* ── Search limits (UCI) ── */
 typedef struct {
-    int  wtime, btime, winc, binc;
-    int  movetime;
-    int  depth;
-    bool infinite;
-    bool ponder;     /* true if we're pondering (search opponent's predicted move) */
-    bool stop;
+    int      wtime, btime, winc, binc;
+    int      movetime;
+    int      depth;
+    long long nodes;    /* node limit; 0 = unlimited */
+    bool     infinite;
+    bool     ponder;     /* true if we're pondering (search opponent's predicted move) */
+    bool     stop;
 } SearchLimits;
 
 /* ── Lazy SMP thread count ──

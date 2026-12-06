@@ -402,7 +402,7 @@ static void annotate_opponent_move(Game *g, SearchResult *r) {
 
 /* ── time management (upstream semantics) ──────────────────────── */
 
-static int compute_movetime(Game *g, long my_time_ms, long my_inc_ms) {
+static int compute_movetime(const Game *g, long my_time_ms, long my_inc_ms) {
     const EngineCfg *ec = &g_cfg.engine;
     if (ec->go_commands.movetime > 0)
         return (int)ec->go_commands.movetime;      /* explicit override */
@@ -429,9 +429,10 @@ static int compute_movetime(Game *g, long my_time_ms, long my_inc_ms) {
         return t;
     }
 
-    /* real-time clock: our own budget formula — salmonengine's go has a
-     * default depth limit that would ignore wtime/btime, so we compute
-     * movetime here (mirrors what python-chess + Move Overhead achieve) */
+    /* real-time clock: our own budget formula — the engine's own wtime/
+     * btime budgeting is a one-shot formula without move_overhead, so we
+     * compute movetime here (mirrors what python-chess + Move Overhead
+     * achieve) */
     long avail = my_time_ms - g_cfg.move_overhead;
     if (avail < 100) avail = 100;
     int t = (int)(avail / 30 + my_inc_ms / 2);
@@ -440,16 +441,92 @@ static int compute_movetime(Game *g, long my_time_ms, long my_inc_ms) {
     return t;
 }
 
-static void build_go_params(const char *out, size_t cap, int movetime) {
-    const EngineCfg *ec = &g_cfg.engine;
-    if (ec->go_commands.depth > 0)
-        snprintf((char *)out, cap, "movetime %d depth %d",
-                 movetime, ec->go_commands.depth);
-    else if (ec->go_commands.nodes > 0)
-        snprintf((char *)out, cap, "movetime %d nodes %d",
-                 movetime, ec->go_commands.nodes);
-    else
-        snprintf((char *)out, cap, "movetime %d", movetime);
+/* ── go-command policy (see bot.h's SalmonCfg block comment) ─────── */
+
+/* index of this game's speed in g_cfg.salmon.go_speed[]:
+ * gameFull's "speed" first, then perf name, then derived from the
+ * initial clock the way lichess categorises (base + 40 moves * inc) */
+static int go_speed_index(const Game *g) {
+    const char *n = g->speed_name[0] ? g->speed_name : g->perf_name;
+    if (n && *n) {
+        if (!strcasecmp(n, "ultraBullet")) return 0;
+        for (int i = 0; i < GO_SPEED_N; i++)
+            if (!strcasecmp(n, go_speed_names[i])) return i;
+    }
+    if (!g->has_clock || g->is_corr) return 4;        /* correspondence */
+    long est_s = g->clock_initial_ms / 1000 + g->clock_inc_ms / 1000 * 40;
+    if (est_s < 180)  return 0;      /* bullet   */
+    if (est_s < 480)  return 1;      /* blitz    */
+    if (est_s < 1500) return 2;      /* rapid    */
+    return 3;                        /* classical */
+}
+
+/* first time-control rule matching the game's initial clock, or -1 */
+static int go_tc_match(const Game *g) {
+    const SalmonCfg *s = &g_cfg.salmon;
+    for (int i = 0; i < s->n_go_tc; i++) {
+        const GoTcCfg *r = &s->go_tc[i];
+        if (g->clock_initial_ms < (long)r->min_base_s * 1000) continue;
+        if (g->clock_inc_ms     < (long)r->min_inc_s * 1000)  continue;
+        return i;
+    }
+    return -1;
+}
+
+typedef struct {
+    int       depth;        /* depth cap sent to the engine; 0 = none */
+    int       movetime;     /* ms budget for this move */
+    long long nodes;        /* node cap; 0 = none (legacy go_commands) */
+} GoCmd;
+
+/* Resolve the go command for this move: the clock-aware budget
+ * (compute_movetime, including the legacy fixed-time override), then
+ * capped/floored by the policy levels — time-control rule > game-speed
+ * override > global — and finally clamped so we never flag ourselves.
+ * Depth and nodes: first policy level that has the field wins; none set
+ * falls back to config.yml's engine.go_commands (unchanged legacy). */
+static void go_cmd_for(const Game *g, long my_time_ms, long my_inc_ms,
+                       GoCmd *out) {
+    const SalmonCfg *s = &g_cfg.salmon;
+    int tc = go_tc_match(g);
+    int sp = go_speed_index(g);
+
+    int depth = tc >= 0 ? s->go_tc[tc].depth : 0;
+    if (!depth && sp >= 0) depth = s->go_speed[sp].depth;
+    if (!depth)            depth = s->go_max_depth;
+    if (!depth)            depth = g_cfg.engine.go_commands.depth;
+
+    int mt = compute_movetime(g, my_time_ms, my_inc_ms);
+    int cap = tc >= 0 ? s->go_tc[tc].movetime_ms : 0;
+    if (!cap && sp >= 0) cap = s->go_speed[sp].movetime_ms;
+    if (!cap)            cap = s->go_max_movetime_ms;
+    if (cap > 0 && mt > cap) mt = cap;
+    if (s->go_min_movetime_ms > 0 && mt < s->go_min_movetime_ms)
+        mt = s->go_min_movetime_ms;
+    /* never budget past the flag (the floor too: a floor we cannot
+     * afford must not eat the clock) */
+    if (g->has_clock && my_time_ms > 0) {
+        long safe = my_time_ms - g_cfg.move_overhead;
+        if (safe < 100) safe = 100;
+        if (mt > safe) mt = (int)safe;
+    }
+
+    out->depth     = depth;
+    out->movetime  = mt;
+    out->nodes     = g_cfg.engine.go_commands.nodes;
+}
+
+static void build_go_params(char *out, size_t cap, const GoCmd *go) {
+    int n = snprintf(out, cap, "movetime %d", go->movetime);
+    if (n < 0 || (size_t)n >= cap) { out[0] = '\0'; return; }
+    if (go->depth > 0) {
+        int w = snprintf(out + n, cap - (size_t)n, " depth %d", go->depth);
+        if (w > 0 && (size_t)w < cap - (size_t)n) n += w;
+    }
+    if (go->nodes > 0) {
+        int w = snprintf(out + n, cap - (size_t)n, " nodes %lld", go->nodes);
+        if (w > 0 && (size_t)w < cap - (size_t)n) n += w;
+    }
 }
 
 /* upstream fake_think_time: pretend to think when >9 moves played */
@@ -545,12 +622,15 @@ static void do_our_move(Game *g, long wtime, long btime, long winc, long binc,
     }
 
     /* ── engine search ────────────────────────────────────────────── */
-    int movetime_ms = compute_movetime(g, my_time, my_inc);
-    char go_params[64];
-    build_go_params(go_params, sizeof go_params, movetime_ms);
+    GoCmd go;
+    go_cmd_for(g, my_time, my_inc, &go);
+    char go_params[96];
+    build_go_params(go_params, sizeof go_params, &go);
+    LOGI("[%s] go %s (%s)", g->game_id, go_params,
+         g->speed_name[0] ? g->speed_name : "no clock");
 
     /* the hard timeout guards against a wedged engine */
-    int hard_ms = movetime_ms * 20 + 5000;
+    int hard_ms = go.movetime * 20 + 5000;
 
     SearchResult r;
     bool ok = engine_go(g->eng, go_params, &r, hard_ms);
@@ -685,6 +765,7 @@ static void handle_game_full(Game *g, JVal *j) {
     g->clock_initial_ms = clock ? (long)j_getn(clock, "initial") : 0;
     g->clock_inc_ms     = clock ? (long)j_getn(clock, "increment") : 0;
     const char *speed = j_gets(j, "speed");
+    snprintf(g->speed_name, sizeof g->speed_name, "%s", speed ? speed : "");
     g->is_corr = speed && strcmp(speed, "correspondence") == 0;
     g->rated = j_getb(j, "rated");
     JVal *perf = j_get(j, "perf");
@@ -696,6 +777,33 @@ static void handle_game_full(Game *g, JVal *j) {
          g->my_color == WHITE ? "white" : "black",
          g->has_clock ? "clock" : (g->is_corr ? "correspondence" : "?"),
          g->rated ? ", rated" : "");
+
+    /* one line showing how the go-command policy resolves for this game,
+     * so the caps are visible without digging through salmonnet.yml */
+    {
+        const SalmonCfg *s = &g_cfg.salmon;
+        int sp = go_speed_index(g);
+        int tc = go_tc_match(g);
+        if (s->go_max_depth || s->go_max_movetime_ms || s->go_min_movetime_ms ||
+            (sp >= 0 && (s->go_speed[sp].depth || s->go_speed[sp].movetime_ms)) ||
+            tc >= 0) {
+            int dep = tc >= 0 ? s->go_tc[tc].depth : 0;
+            if (!dep && sp >= 0) dep = s->go_speed[sp].depth;
+            if (!dep)            dep = s->go_max_depth;
+            int cap = tc >= 0 ? s->go_tc[tc].movetime_ms : 0;
+            if (!cap && sp >= 0) cap = s->go_speed[sp].movetime_ms;
+            if (!cap)            cap = s->go_max_movetime_ms;
+            char base[64] = "auto";
+            if (g->clock_initial_ms > 0)
+                snprintf(base, sizeof base, "%ld+%ld",
+                         g->clock_initial_ms / 1000, g->clock_inc_ms / 1000);
+            LOGI("[%s] go policy: speed=%s tc=%s -> depth<=%d movetime<=%dms%s",
+                 g->game_id, go_speed_names[sp >= 0 ? sp : 1], base,
+                 dep, cap,
+                 s->go_min_movetime_ms > 0 ?
+                     " (floor set)" : "");
+        }
+    }
 
     if (g->stat) {
         pthread_mutex_lock(&g_statreg_mtx);
@@ -1045,6 +1153,9 @@ void *game_thread(void *arg) {
                 break;
             }
             if (++reconnects > 10) break;
+            LOGW("[%s] game stream dropped%s — reconnecting (try %d/10)",
+                 g.game_id, st ? " (network error)" : "",
+                 reconnects);
             http_stream_close(g.hs);
             g.hs = NULL;
             msleep(2000);

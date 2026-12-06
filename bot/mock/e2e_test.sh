@@ -90,7 +90,7 @@ engine:
     Hash: 16
     OwnBook: false
     go_commands:
-      movetime: 500
+      depth: 20
 
 abort_time: 30
 move_overhead: 500
@@ -144,9 +144,25 @@ cloud_base: "http://127.0.0.1:$MOCK_PORT"
 annotate_default: false
 analysis_depth: 10
 analysis_movetime_ms: 400
+go_policy:
+  max_depth: 12
+  max_movetime_ms: 1000
+  min_movetime_ms: 100
+  speeds:
+    bullet:
+      depth: 4
+      movetime_ms: 600
+  time_controls:
+    - base_at_least: 50
+      inc_at_least: 0
+      depth: 6
+      movetime_ms: 700
 EOF
 
-"$BOT" --check-config --master -c "$WORK/A/config.yml" > /dev/null || fail "master config.yml does not parse"
+"$BOT" --check-config --master -c "$WORK/A/config.yml" \
+  | grep -q "go policy: max_depth=12 max_movetime=1000ms" \
+  || fail "--check-config does not show the go policy"
+echo "OK: --check-config dumps the go policy"
 
 # ── start mock ────────────────────────────────────────────────────────
 python3 mock_lichess.py $MOCK_PORT > "$WORK/mock.log" 2>&1 &
@@ -195,12 +211,18 @@ sleep 3
 grep -aq "declined challenge gx .*variant" "$WORK/A/alpha.log" || fail "variant challenge not declined"
 echo "OK: challenge filter declines unsupported variant"
 
-# ── four blitz games ───────────────────────────────────────────────────
-for g in g1 g2 g3 g4; do
+# ── four clocked games.  60+1 games are 'bullet' by lichess's own
+# estimate AND match the >=50s time-control rule (depth<=6, <=700ms);
+# g4 is 30+1 — still bullet, but BELOW the rule, so it must resolve
+# through the per-speed bullet override (depth<=4, <=600ms) instead.
+for g in g1 g2 g3; do
   curl -s -X POST "http://127.0.0.1:$MOCK_PORT/admin/newgame" \
        -d "{\"game_id\": \"$g\", \"bot_white\": true, \"seed\": $RANDOM, \"clock_ms\": 60000}" > /dev/null
   sleep 1
 done
+curl -s -X POST "http://127.0.0.1:$MOCK_PORT/admin/newgame" \
+     -d '{"game_id": "g4", "bot_white": true, "seed": 4242, "clock_ms": 30000}' > /dev/null
+sleep 1
 
 sleep 10
 grep -aq "game g1: playing locally" "$WORK/A/alpha.log" || fail "g1 not played by the master"
@@ -209,6 +231,24 @@ TAKEN=$(grep -ac "taken from master assign" "$WORK/B/beta.log" || true)
 [ "${ASSIGNED:-0}" -ge 1 ] || fail "no games assigned to the worker"
 [ "${TAKEN:-0}" -ge 1 ] || fail "worker took ${TAKEN:-0} games"
 echo "OK: partitioning works (${ASSIGNED} games to beta, ${TAKEN} taken)"
+
+# ── go-command policy: TC rule vs per-speed override ───────────────────
+# give the games time to leave the opening books (ply 1 polyglot, then
+# chessdb covers the first few fullmoves) before asserting on the go
+# lines the engines actually received
+sleep 15
+ALLLOG="$WORK/A/alpha.log $WORK/B/beta.log"
+grep -Eq "go policy: speed=bullet tc=60\+1 -> depth<=6 movetime<=700ms" $ALLLOG \
+  || fail "60+1 games did not resolve through the time-control rule"
+grep -Eq "go policy: speed=bullet tc=30\+1 -> depth<=4 movetime<=600ms" $ALLLOG \
+  || fail "30+1 game did not resolve through the per-speed override"
+grep -Eq "go movetime [0-9]+ depth 6 \(bullet\)" $ALLLOG \
+  || fail "no go command carries the TC-rule depth cap (6)"
+grep -Eq "go movetime [0-9]+ depth 4 \(bullet\)" $ALLLOG \
+  || fail "no go command carries the bullet speed-override depth cap (4)"
+grep -Eq "go movetime (600|700) depth" $ALLLOG \
+  || fail "the per-move budget was not capped by the policy (expected 600/700ms)"
+echo "OK: go policy resolved (TC rule -> depth 6 / 700ms, bullet override -> depth 4 / 600ms)"
 
 # ── endgame game -> online EGTB moves ─────────────────────────────────
 curl -s -X POST "http://127.0.0.1:$MOCK_PORT/admin/newgame" \

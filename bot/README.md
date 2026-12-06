@@ -93,10 +93,12 @@ network is shown live:
   **enrollment command** (`--worker --connect ... --node-id ... --key
   ...`) to paste on the worker machine.
 - **Engine tab** — the engine profile pushed to every worker: engine
-  binary, Threads/Hash/OwnBook, polyglot books, online books
-  (chessdb / cloud / explorer / online endgame tablebase) with all
-  their knobs, book endpoint overrides (mirrors), draw/resign policy,
-  coaching settings.  *Apply to network* pushes immediately.
+  binary, Threads/Hash/OwnBook, **go command policy** (max search depth
+  and per-move time caps, globally, per game speed, and by time-control
+  rules), polyglot books, online books (chessdb / cloud / explorer /
+  online endgame tablebase) with all their knobs, book endpoint
+  overrides (mirrors), draw/resign policy, coaching settings.
+  *Apply to network* pushes immediately.
 - **Lichess tab** — token (secret field), URL, challenge filter,
   time controls, matchmaking, PGN directory; *Save & activate*
   writes `config.yml`.
@@ -137,7 +139,33 @@ analysis_depth: 12
 analysis_movetime_ms: 1000
 accept_draw_when_losing_cp: 600
 summary_on_finish: true
+go_policy:                       # go-command policy (Engine tab):
+  max_depth: 24                  #   depth / per-move time caps, 0 = off
+  max_movetime_ms: 8000          #   per field the first set wins:
+  min_movetime_ms: 200           #   time-control rule > game-speed
+  speeds:                        #   override > global; nothing set =
+    bullet:                      #   the clock-aware budget plus
+      depth: 10                  #   config.yml engine.go_commands
+      movetime_ms: 800
+  time_controls:                 # first match wins (base/inc in s)
+    - base_at_least: 60
+      inc_at_least: 1
+      depth: 20
+      movetime_ms: 3000
 ```
+
+The **go command policy** decides what the bot may put on the `go` line
+it sends the engine on each move: a hard **depth cap** and a **per-move
+time cap**/**floor**.  Three levels, most specific first per field — a
+time-control rule matching the game's initial clock (`base_at_least` /
+`inc_at_least`, in seconds, first matching rule wins), the per-game-speed
+override (bullet / blitz / rapid / classical / correspondence;
+ultraBullet rides the bullet slot), and the global caps.  The budget
+itself stays clock-aware — the caps only clamp it, so the bot can never
+flag itself; a floor must also fit the remaining clock or it is ignored.
+Nothing set anywhere keeps the legacy behaviour: the clock-aware budget
+plus `config.yml`'s `engine.go_commands` overrides (which the engine now
+also honours — `go nodes N` used to be parsed but ignored).
 
 Workers receive all of this (plus the token and the lichess-bot
 settings) in the master's `welcome` message after authentication, and

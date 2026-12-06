@@ -106,7 +106,10 @@ class MockGame:
         self.invalid_moves = 0
 
         # chat script: after the opponent's Nth move. !nps/!eval late so
-        # the engine (not the books) produced the stats being asked about.
+        # the engine (not the books) produced the stats being asked about,
+        # and twice (also at 9/10) because a chat pushed while the bot is
+        # inside its stream-reconnect window is dropped — lichess does not
+        # replay old chat either, so a retry is the honest expectation.
         self.chat_script = {
             1: "!togglehelp",
             2: "!ping",
@@ -114,7 +117,29 @@ class MockGame:
             4: "!help",
             7: "!nps",
             8: "!eval",
+            9: "!nps",
+            10: "!eval",
         }
+
+    # ── lichess fields ────────────────────────────────────────
+    def speed_of(self):
+        """The 'speed'/'perf' lichess reports for this game's clock:
+        categorised the way lichess does (base + 40 moves * inc), so the
+        bot's per-speed go policy and stats are exercised for real
+        (gameFull always said 'correspondence' before, which the bot
+        believed)."""
+        if self.speed_override:
+            return self.speed_override
+        if not self.clock_ms:
+            return "correspondence"
+        est = self.clock_ms / 1000 + (self.inc_ms / 1000) * 40
+        if est < 180:
+            return "bullet"
+        if est < 480:
+            return "blitz"
+        if est < 1500:
+            return "rapid"
+        return "classical"
 
     # ── streams ────────────────────────────────────────────────────
     def broadcast(self, obj):
@@ -147,8 +172,8 @@ class MockGame:
             "type": "gameFull",
             "id": self.id,
             "variant": {"key": "standard", "name": "Standard", "short": "Std"},
-            "speed": "correspondence",
-            "perf": {"name": "Correspondence"},
+            "speed": self.speed_of(),
+            "perf": {"name": self.speed_of().title()},
             "rated": False,
             "createdAt": int(time.time() * 1000),
             "white": {"id": wid, "name": wname, "title": None, "rating": 1500},
@@ -167,7 +192,7 @@ class MockGame:
               else {"type": "clock",
                     "limit": self.clock_ms // 1000,
                     "increment": max(1, self.inc_ms // 1000)})
-        speed = self.speed_override or ("correspondence" if not self.clock_ms else "blitz")
+        speed = self.speed_of()
         return {
             "type": "challenge",
             "challenge": {

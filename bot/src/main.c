@@ -1237,6 +1237,22 @@ int main(int argc, char **argv) {
                                                    : "no note");
             printf("  network_key=%s\n", g_netcfg.key[0] ? "(set)" : "(none)");
             printf("  challenge concurrency=%d\n", g_cfg.challenge.concurrency);
+            {
+                const SalmonCfg *s = &g_cfg.salmon;
+                printf("  go policy: max_depth=%d max_movetime=%dms "
+                       "min_movetime=%dms tc_rules=%d\n",
+                       s->go_max_depth, s->go_max_movetime_ms,
+                       s->go_min_movetime_ms, s->n_go_tc);
+                for (int i = 0; i < GO_SPEED_N; i++)
+                    if (s->go_speed[i].depth || s->go_speed[i].movetime_ms)
+                        printf("    %s: depth<=%d movetime<=%dms\n",
+                               go_speed_names[i], s->go_speed[i].depth,
+                               s->go_speed[i].movetime_ms);
+                for (int i = 0; i < s->n_go_tc; i++)
+                    printf("    base>=%ds inc>=%ds: depth<=%d movetime<=%dms\n",
+                           s->go_tc[i].min_base_s, s->go_tc[i].min_inc_s,
+                           s->go_tc[i].depth, s->go_tc[i].movetime_ms);
+            }
             return 0;
         }
 

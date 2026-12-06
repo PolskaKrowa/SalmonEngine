@@ -261,6 +261,12 @@ struct Console {
     Fl_Check_Button *c_chat, *c_annot, *c_summary;
     Fl_Input *c_depth, *c_movetime, *c_drawcp;
 
+    /* engine tab: go command policy */
+    Fl_Input *e_go_maxdepth, *e_go_maxmt, *e_go_minmt;
+    Fl_Input *e_go_sp_depth[GO_SPEED_N], *e_go_sp_mt[GO_SPEED_N];
+    Fl_Input *e_go_tc_base[GO_TC_RULES], *e_go_tc_inc[GO_TC_RULES],
+             *e_go_tc_depth[GO_TC_RULES], *e_go_tc_mt[GO_TC_RULES];
+
     /* lichess tab */
     Fl_Secret_Input *l_token;
     Fl_Input *l_url;
@@ -702,12 +708,53 @@ static void engine_form_to_cfg() {
     snprintf(s->tablebase_base, sizeof s->tablebase_base, "%s", C.e_egtb_base->value());
     snprintf(s->explorer_base, sizeof s->explorer_base, "%s", C.e_exp_base->value());
     snprintf(s->cloud_base, sizeof s->cloud_base, "%s", C.e_cloud_base->value());
+    /* a blank endpoint field means "use the default", not "" — without
+     * this, books.c would build the host-less "/cdb.php?..." and every
+     * book query would fail with (URL/network failure) */
+    salmon_fix_bases();
+    /* show the repaired values (empty -> default, missing scheme -> http://) */
+    C.e_chessdb_base->value(g_cfg.salmon.chessdb_base);
+    C.e_egtb_base->value(g_cfg.salmon.tablebase_base);
+    C.e_exp_base->value(g_cfg.salmon.explorer_base);
+    C.e_cloud_base->value(g_cfg.salmon.cloud_base);
     s->chat_commands_enabled = C.c_chat->value() != 0;
     s->annotate_default = C.c_annot->value() != 0;
     s->analysis_depth = (int)inp_l(C.c_depth, 12);
     s->analysis_movetime_ms = (int)inp_l(C.c_movetime, 1000);
     s->accept_draw_when_losing_cp = (int)inp_l(C.c_drawcp, 600);
     s->summary_on_finish = C.c_summary->value() != 0;
+
+    /* go-command policy (negative / empty fields read as 0 = off) */
+    {
+        long v;
+        v = inp_l(C.e_go_maxdepth, 0);
+        s->go_max_depth       = v > 0 ? (int)v : 0;
+        v = inp_l(C.e_go_maxmt, 0);
+        s->go_max_movetime_ms = v > 0 ? (int)v : 0;
+        v = inp_l(C.e_go_minmt, 0);
+        s->go_min_movetime_ms = v > 0 ? (int)v : 0;
+        for (int i = 0; i < GO_SPEED_N; i++) {
+            v = inp_l(C.e_go_sp_depth[i], 0);
+            s->go_speed[i].depth       = v > 0 ? (int)v : 0;
+            v = inp_l(C.e_go_sp_mt[i], 0);
+            s->go_speed[i].movetime_ms  = v > 0 ? (int)v : 0;
+        }
+        int n = 0;
+        for (int i = 0; i < GO_TC_RULES; i++) {
+            long b = inp_l(C.e_go_tc_base[i], 0);
+            long inc = inp_l(C.e_go_tc_inc[i], 0);
+            long d = inp_l(C.e_go_tc_depth[i], 0);
+            long mt = inp_l(C.e_go_tc_mt[i], 0);
+            if (b <= 0 && inc <= 0 && d <= 0 && mt <= 0)
+                continue;                    /* empty row = junk */
+            GoTcCfg *t = &s->go_tc[n++];
+            t->min_base_s  = b   > 0 ? (int)b   : 0;
+            t->min_inc_s   = inc > 0 ? (int)inc : 0;
+            t->depth       = d   > 0 ? (int)d   : 0;
+            t->movetime_ms = mt  > 0 ? (int)mt  : 0;
+        }
+        s->n_go_tc = n;
+    }
 }
 
 static void cb_engine_apply(Fl_Widget *, void *) {
@@ -795,6 +842,35 @@ static void engine_form_from_cfg() {
     C.c_movetime->value(buf);
     snprintf(buf, sizeof buf, "%d", g_cfg.salmon.accept_draw_when_losing_cp);
     C.c_drawcp->value(buf);
+
+    /* go-command policy */
+    const SalmonCfg *gp = &g_cfg.salmon;
+    snprintf(buf, sizeof buf, "%d", gp->go_max_depth);       C.e_go_maxdepth->value(buf);
+    snprintf(buf, sizeof buf, "%d", gp->go_max_movetime_ms); C.e_go_maxmt->value(buf);
+    snprintf(buf, sizeof buf, "%d", gp->go_min_movetime_ms); C.e_go_minmt->value(buf);
+    for (int i = 0; i < GO_SPEED_N; i++) {
+        snprintf(buf, sizeof buf, "%d", gp->go_speed[i].depth);
+        C.e_go_sp_depth[i]->value(buf);
+        snprintf(buf, sizeof buf, "%d", gp->go_speed[i].movetime_ms);
+        C.e_go_sp_mt[i]->value(buf);
+    }
+    for (int i = 0; i < GO_TC_RULES; i++) {
+        if (i < gp->n_go_tc) {
+            snprintf(buf, sizeof buf, "%d", gp->go_tc[i].min_base_s);
+            C.e_go_tc_base[i]->value(buf);
+            snprintf(buf, sizeof buf, "%d", gp->go_tc[i].min_inc_s);
+            C.e_go_tc_inc[i]->value(buf);
+            snprintf(buf, sizeof buf, "%d", gp->go_tc[i].depth);
+            C.e_go_tc_depth[i]->value(buf);
+            snprintf(buf, sizeof buf, "%d", gp->go_tc[i].movetime_ms);
+            C.e_go_tc_mt[i]->value(buf);
+        } else {
+            C.e_go_tc_base[i]->value("0");
+            C.e_go_tc_inc[i]->value("0");
+            C.e_go_tc_depth[i]->value("0");
+            C.e_go_tc_mt[i]->value("0");
+        }
+    }
 }
 
 /* ── lichess tab ───────────────────────────────────────────────── */
@@ -1226,8 +1302,92 @@ static Fl_Group *tab_engine(Fl_Tabs *tabs, int tx, int ty, int W, int H) {
                             "engine binary & UCI (pushed to every worker)");
     b0->labelsize(11); b0->align(FL_ALIGN_TOP_LEFT);
 
-    /* ── polyglot ────────────────────────────────────────────────── */
+    /* ── go command policy ── resolved by game.c's go_cmd_for():
+     * a matching time-control rule beats the per-speed override
+     * beats the global caps; 0 anywhere = inherit / off; nothing
+     * set = the clock-aware budget + config.yml go_commands ── */
     y += 54;
+    Fl_Box *bg = new Fl_Box(FL_ENGRAVED_BOX, x0, y, 860, 256,
+                            "go command policy (depth caps & per-move time budget)");
+    bg->labelsize(11); bg->align(FL_ALIGN_TOP_LEFT);
+
+    /* left column: global caps + per-speed overrides */
+    C.e_go_maxdepth = mk_int(g, x0 + 10, y + 16, 60, 20, "max depth", 0);
+    C.e_go_maxmt    = mk_int(g, x0 + 90, y + 16, 90, 20, "max move time ms", 0);
+    C.e_go_minmt    = mk_int(g, x0 + 200, y + 16, 90, 20, "min move time ms", 0);
+    {
+        Fl_Box *h = new Fl_Box(FL_NO_BOX, x0 + 10, y + 58, 440, 26,
+            "caps every search; 0 = off. The budget stays clock-aware,\n"
+            "so the bot can never flag itself.");
+        h->labelsize(10);
+        h->align(FL_ALIGN_LEFT | FL_ALIGN_WRAP | FL_ALIGN_INSIDE | FL_ALIGN_TOP);
+    }
+    {
+        Fl_Box *h = new Fl_Box(FL_NO_BOX, x0 + 10, y + 88, 440, 14,
+                               "per game speed (0 = inherit the global caps)");
+        h->labelsize(10);
+        h->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
+        Fl_Box *ch = new Fl_Box(FL_NO_BOX, x0 + 100, y + 102, 240, 14,
+                                "depth      movetime ms");
+        ch->labelfont(MONO); ch->labelsize(10);
+        ch->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
+    }
+    for (int i = 0; i < GO_SPEED_N; i++) {
+        int ry = y + 116 + i * 26;
+        Fl_Box *l = new Fl_Box(FL_NO_BOX, x0 + 10, ry, 84, 20, "");
+        l->copy_label(go_speed_names[i]);
+        l->labelsize(10);
+        l->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
+        C.e_go_sp_depth[i] = new Fl_Int_Input(x0 + 100, ry, 56, 20);
+        C.e_go_sp_depth[i]->textfont(MONO); C.e_go_sp_depth[i]->textsize(10);
+        C.e_go_sp_depth[i]->value("0");
+        g->add(C.e_go_sp_depth[i]);
+        C.e_go_sp_mt[i] = new Fl_Int_Input(x0 + 170, ry, 80, 20);
+        C.e_go_sp_mt[i]->textfont(MONO); C.e_go_sp_mt[i]->textsize(10);
+        C.e_go_sp_mt[i]->value("0");
+        g->add(C.e_go_sp_mt[i]);
+    }
+
+    /* right column: time-control rules (first match wins) */
+    {
+        Fl_Box *h = new Fl_Box(FL_NO_BOX, x0 + 470, y + 18, 390, 14,
+                               "time-control rules (first match wins)");
+        h->labelsize(10);
+        h->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
+        Fl_Box *ch = new Fl_Box(FL_NO_BOX, x0 + 470, y + 32, 390, 14,
+                                "base>=s  inc>=s  depth  move ms");
+        ch->labelfont(MONO); ch->labelsize(10);
+        ch->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
+    }
+    for (int i = 0; i < GO_TC_RULES; i++) {
+        int ry = y + 46 + i * 26;
+        Fl_Int_Input *in[4];
+        in[0] = new Fl_Int_Input(x0 + 470, ry, 60, 20);
+        in[1] = new Fl_Int_Input(x0 + 540, ry, 60, 20);
+        in[2] = new Fl_Int_Input(x0 + 610, ry, 56, 20);
+        in[3] = new Fl_Int_Input(x0 + 676, ry, 82, 20);
+        C.e_go_tc_base[i]  = in[0];
+        C.e_go_tc_inc[i]   = in[1];
+        C.e_go_tc_depth[i] = in[2];
+        C.e_go_tc_mt[i]    = in[3];
+        for (int k = 0; k < 4; k++) {
+            in[k]->textfont(MONO); in[k]->textsize(10);
+            in[k]->value("0");
+            g->add(in[k]);
+        }
+    }
+    {
+        Fl_Box *h = new Fl_Box(FL_NO_BOX, x0 + 470, y + 202, 390, 48,
+            "matched against the game's initial clock;\n"
+            "0 base/inc = matches anything, 0 caps = inherit.\n"
+            "(ultraBullet rides the bullet slot; the most\n"
+            "specific setting wins per field)");
+        h->labelsize(10);
+        h->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE | FL_ALIGN_TOP);
+    }
+
+    /* ── polyglot ── */
+    y += 264;
     Fl_Box *b1 = new Fl_Box(FL_ENGRAVED_BOX, x0, y, 460, 212,
                             "polyglot opening book (.bin, one path per line)");
     b1->labelsize(11); b1->align(FL_ALIGN_TOP_LEFT);

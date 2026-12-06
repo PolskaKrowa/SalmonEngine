@@ -20,6 +20,20 @@
  *   chessdb_base: ...             # book endpoints + coaching (pushed to
  *   tablebase_base: ...           #   every worker; the GUI's Engine tab
  *   annotate_default: false       #   edits these, hand edits work too)
+ *
+ *   go_policy:                    # go-command policy (Engine tab), see
+ *     max_depth: 24                #   bot.h's SalmonCfg block for the
+ *     max_movetime_ms: 8000       #   resolution order; 0 = not set
+ *     min_movetime_ms: 200
+ *     speeds:
+ *       bullet:
+ *         depth: 10
+ *         movetime_ms: 800
+ *     time_controls:              # first match wins (base/inc in seconds)
+ *       - base_at_least: 60
+ *         inc_at_least: 1
+ *         depth: 20
+ *         movetime_ms: 3000
  */
 #include "bot.h"
 #include "netcfg.h"
@@ -108,28 +122,59 @@ bool netcfg_load(const char *path) {
     s->accept_draw_when_losing_cp = (int)y_getn(root, "accept_draw_when_losing_cp",
                                                 s->accept_draw_when_losing_cp);
 
-    /* strip trailing '/', add http:// when the scheme is missing: books.c
-     * concatenates base + "/cdb.php", so a host-less base would produce
-     * "/cdb.php?..." which curl rejects with "No host part in the URL" */
-    static const struct { const char *name; char *buf; size_t cap; } bases[] = {
-        { "chessdb_base",    g_cfg.salmon.chessdb_base,    sizeof g_cfg.salmon.chessdb_base },
-        { "tablebase_base",  g_cfg.salmon.tablebase_base,  sizeof g_cfg.salmon.tablebase_base },
-        { "explorer_base",   g_cfg.salmon.explorer_base,   sizeof g_cfg.salmon.explorer_base },
-        { "cloud_base",      g_cfg.salmon.cloud_base,      sizeof g_cfg.salmon.cloud_base },
-    };
-    for (size_t i = 0; i < sizeof bases / sizeof bases[0]; i++) {
-        char *b = bases[i].buf;
-        size_t l = strlen(b);
-        while (l > 0 && b[l - 1] == '/') b[--l] = '\0';
-        if (l == 0)
-            continue;                    /* keep the compiled-in default */
-        if (!strstr(b, "://")) {
-            char tmp[192];
-            snprintf(tmp, sizeof tmp, "http://%s", b);
-            snprintf(b, bases[i].cap, "%s", tmp);
-            LOGW("salmonnet: %s has no scheme — repaired to %s", bases[i].name, b);
+    /* go-command policy (the Engine tab's "go command policy" box):
+     * global caps + per-speed overrides + time-control rules; all
+     * optional, absent keys keep the current (default: off) values */
+    YNode *gp = y_get(root, "go_policy");
+    if (gp && gp->t == Y_MAP) {
+        s->go_max_depth       = (int)y_getn(gp, "max_depth", s->go_max_depth);
+        s->go_max_movetime_ms = (int)y_getn(gp, "max_movetime_ms", s->go_max_movetime_ms);
+        s->go_min_movetime_ms = (int)y_getn(gp, "min_movetime_ms", s->go_min_movetime_ms);
+        if (s->go_max_depth < 0) s->go_max_depth = 0;
+        if (s->go_max_movetime_ms < 0) s->go_max_movetime_ms = 0;
+        if (s->go_min_movetime_ms < 0) s->go_min_movetime_ms = 0;
+
+        YNode *speeds = y_get(gp, "speeds");
+        if (speeds && speeds->t == Y_MAP)
+            for (int i = 0; i < GO_SPEED_N; i++) {
+                YNode *v = y_get(speeds, go_speed_names[i]);
+                if (!v || v->t != Y_MAP) continue;
+                s->go_speed[i].depth =
+                    (int)y_getn(v, "depth", s->go_speed[i].depth);
+                s->go_speed[i].movetime_ms =
+                    (int)y_getn(v, "movetime_ms", s->go_speed[i].movetime_ms);
+                if (s->go_speed[i].depth < 0) s->go_speed[i].depth = 0;
+                if (s->go_speed[i].movetime_ms < 0) s->go_speed[i].movetime_ms = 0;
+            }
+
+        YNode *tcs = y_get(gp, "time_controls");
+        if (tcs && tcs->t == Y_SEQ) {
+            s->n_go_tc = 0;
+            for (YNode *r = tcs->child; r && s->n_go_tc < GO_TC_RULES; r = r->next) {
+                GoTcCfg *t = &s->go_tc[s->n_go_tc];
+                t->min_base_s   = (int)y_getn(r, "base_at_least", 0);
+                t->min_inc_s    = (int)y_getn(r, "inc_at_least", 0);
+                t->depth        = (int)y_getn(r, "depth", 0);
+                t->movetime_ms  = (int)y_getn(r, "movetime_ms", 0);
+                if (t->min_base_s < 0)  t->min_base_s = 0;
+                if (t->min_inc_s  < 0)  t->min_inc_s = 0;
+                if (t->depth < 0)       t->depth = 0;
+                if (t->movetime_ms < 0) t->movetime_ms = 0;
+                /* skip fully-empty rows (nothing set anywhere = junk) */
+                if (t->min_base_s == 0 && t->min_inc_s == 0 &&
+                    t->depth == 0 && t->movetime_ms == 0)
+                    continue;
+                s->n_go_tc++;
+            }
         }
     }
+
+    /* strip trailing '/', add http:// when the scheme is missing, and
+     * fall back to the compiled-in defaults when a base is empty —
+     * books.c concatenates base + "/cdb.php", so a host-less base
+     * would produce "/cdb.php?..." which curl rejects with
+     * "No host part in the URL" */
+    salmon_fix_bases();
 
     lock();
     snprintf(g_netcfg.listen, sizeof g_netcfg.listen, "%s", listen);
@@ -220,6 +265,44 @@ bool netcfg_save(const char *path) {
         s->annotate_default ? "true" : "false",
         s->summary_on_finish ? "true" : "false",
         s->analysis_depth, s->analysis_movetime_ms, s->accept_draw_when_losing_cp);
+
+    /* go-command policy; only speeds/rules with something set are
+     * written (0 everywhere = section with bare globals = policy off) */
+    fprintf(f,
+        "\n# go command policy (Engine tab): depth caps + per-move time.\n"
+        "# Per field, the first set (>0) wins: matching time-control rule\n"
+        "# > game-speed override > global; nothing set = clock-aware auto\n"
+        "# plus config.yml engine.go_commands (the legacy behaviour).\n"
+        "go_policy:\n"
+        "  max_depth: %d        # global depth cap, 0 = none\n"
+        "  max_movetime_ms: %d  # global move-time cap, 0 = none\n"
+        "  min_movetime_ms: %d  # global move-time floor, 0 = none\n",
+        s->go_max_depth, s->go_max_movetime_ms, s->go_min_movetime_ms);
+    bool any_speed = false;
+    for (int i = 0; i < GO_SPEED_N; i++)
+        if (s->go_speed[i].depth || s->go_speed[i].movetime_ms)
+            any_speed = true;
+    if (any_speed) {
+        fprintf(f, "  speeds:              # per game speed, 0 = inherit\n");
+        for (int i = 0; i < GO_SPEED_N; i++) {
+            if (!s->go_speed[i].depth && !s->go_speed[i].movetime_ms)
+                continue;
+            fprintf(f, "    %s:\n      depth: %d\n      movetime_ms: %d\n",
+                    go_speed_names[i],
+                    s->go_speed[i].depth, s->go_speed[i].movetime_ms);
+        }
+    }
+    if (s->n_go_tc > 0) {
+        fprintf(f, "  time_controls:       # first match wins (base/inc in s)\n");
+        for (int i = 0; i < s->n_go_tc; i++)
+            fprintf(f,
+                    "    - base_at_least: %d\n"
+                    "      inc_at_least: %d\n"
+                    "      depth: %d\n"
+                    "      movetime_ms: %d\n",
+                    s->go_tc[i].min_base_s, s->go_tc[i].min_inc_s,
+                    s->go_tc[i].depth, s->go_tc[i].movetime_ms);
+    }
 
     if (nws > 0) {
         fprintf(f, "\n# Authorised workers (empty list would mean open enrolment:\n"
@@ -470,13 +553,28 @@ size_t cfg_to_json(char *dst, size_t cap) {
            "\"chat_commands_enabled\":%s,\"annotate_default\":%s,"
            "\"analysis_depth\":%d,\"analysis_movetime_ms\":%d,"
            "\"accept_draw_when_losing_cp\":%d,\"summary_on_finish\":%s,"
-           "\"max_games_per_node\":%d},",
+           "\"max_games_per_node\":%d,\"go\":{",
            s->chessdb_base, s->tablebase_base, s->explorer_base, s->cloud_base,
            s->chat_commands_enabled ? "true" : "false",
            s->annotate_default ? "true" : "false",
            s->analysis_depth, s->analysis_movetime_ms,
            s->accept_draw_when_losing_cp, s->summary_on_finish ? "true" : "false",
            g_netcfg.max_games_per_worker);
+    /* go-command policy: speeds as [depth, movetime] pairs, tc rules
+     * as [base_s, inc_s, depth, movetime] quadruples (compact, and the
+     * applier reads positionally so old/new masters interoperate) */
+    APPEND("\"max_depth\":%d,\"max_movetime_ms\":%d,\"min_movetime_ms\":%d,",
+           s->go_max_depth, s->go_max_movetime_ms, s->go_min_movetime_ms);
+    APPEND("\"speeds\":[");
+    for (int i = 0; i < GO_SPEED_N; i++)
+        APPEND("%s[%d,%d]", i ? "," : "",
+               s->go_speed[i].depth, s->go_speed[i].movetime_ms);
+    APPEND("],\"time_controls\":[");
+    for (int i = 0; i < s->n_go_tc; i++)
+        APPEND("%s[%d,%d,%d,%d]", i ? "," : "",
+               s->go_tc[i].min_base_s, s->go_tc[i].min_inc_s,
+               s->go_tc[i].depth, s->go_tc[i].movetime_ms);
+    APPEND("]}},");
 
     APPEND("\"hb_ms\":%d}", g_netcfg.hb_interval_ms);
     if (pos >= cap) { dst[0] = '\0'; return 0; }
@@ -653,13 +751,16 @@ bool cfg_apply_jval(const JVal *jv) {
     if (sj) {
         SalmonCfg *s2 = &c->salmon;
         const char *s;
-        if ((s = j_gets(sj, "chessdb_base")))
+        /* empty bases are skipped (same as the YAML loader): an empty
+         * value would otherwise clobber a working default with "", and
+         * books.c would query the host-less "/cdb.php?..." */
+        if ((s = j_gets(sj, "chessdb_base")) && *s)
             snprintf(s2->chessdb_base, sizeof s2->chessdb_base, "%s", s);
-        if ((s = j_gets(sj, "tablebase_base")))
+        if ((s = j_gets(sj, "tablebase_base")) && *s)
             snprintf(s2->tablebase_base, sizeof s2->tablebase_base, "%s", s);
-        if ((s = j_gets(sj, "explorer_base")))
+        if ((s = j_gets(sj, "explorer_base")) && *s)
             snprintf(s2->explorer_base, sizeof s2->explorer_base, "%s", s);
-        if ((s = j_gets(sj, "cloud_base")))
+        if ((s = j_gets(sj, "cloud_base")) && *s)
             snprintf(s2->cloud_base, sizeof s2->cloud_base, "%s", s);
         s2->chat_commands_enabled    = jb(sj, "chat_commands_enabled", s2->chat_commands_enabled);
         s2->annotate_default         = jb(sj, "annotate_default", s2->annotate_default);
@@ -668,6 +769,56 @@ bool cfg_apply_jval(const JVal *jv) {
         s2->accept_draw_when_losing_cp = (int)jn(sj, "accept_draw_when_losing_cp", s2->accept_draw_when_losing_cp);
         s2->summary_on_finish        = jb(sj, "summary_on_finish", s2->summary_on_finish);
         s2->max_games_per_node       = (int)jn(sj, "max_games_per_node", s2->max_games_per_node);
+        /* repair what did come through (missing scheme, trailing '/') */
+        salmon_fix_bases();
+
+        /* go-command policy (see cfg_to_json's mirrored writer) */
+        JVal *go = j_get(sj, "go");
+        if (go) {
+            int v;
+            v = (int)jn(go, "max_depth", s2->go_max_depth);
+            s2->go_max_depth = v > 0 ? v : 0;
+            v = (int)jn(go, "max_movetime_ms", s2->go_max_movetime_ms);
+            s2->go_max_movetime_ms = v > 0 ? v : 0;
+            v = (int)jn(go, "min_movetime_ms", s2->go_min_movetime_ms);
+            s2->go_min_movetime_ms = v > 0 ? v : 0;
+
+            JVal *speeds = j_get(go, "speeds");
+            if (speeds && speeds->t == JT_ARR) {
+                int i = 0;
+                for (JVal *e = speeds->child; e && i < GO_SPEED_N; e = e->next, i++) {
+                    if (e->t != JT_ARR || !e->child) continue;
+                    int d = (int)j_num(e->child);
+                    int m = e->child->next ? (int)j_num(e->child->next) : 0;
+                    s2->go_speed[i].depth       = d > 0 ? d : 0;
+                    s2->go_speed[i].movetime_ms = m > 0 ? m : 0;
+                }
+            }
+
+            JVal *tcs = j_get(go, "time_controls");
+            if (tcs && tcs->t == JT_ARR) {
+                s2->n_go_tc = 0;
+                for (JVal *e = tcs->child; e && s2->n_go_tc < GO_TC_RULES; e = e->next) {
+                    if (e->t != JT_ARR || !e->child) continue;
+                    GoTcCfg *t = &s2->go_tc[s2->n_go_tc];
+                    t->min_base_s  = (int)j_num(e->child);
+                    JVal *x1 = e->child->next;
+                    JVal *x2 = x1 ? x1->next : NULL;
+                    JVal *x3 = x2 ? x2->next : NULL;
+                    t->min_inc_s   = x1 ? (int)j_num(x1) : 0;
+                    t->depth       = x2 ? (int)j_num(x2) : 0;
+                    t->movetime_ms = x3 ? (int)j_num(x3) : 0;
+                    if (t->min_base_s < 0)  t->min_base_s = 0;
+                    if (t->min_inc_s  < 0)  t->min_inc_s  = 0;
+                    if (t->depth < 0)       t->depth = 0;
+                    if (t->movetime_ms < 0) t->movetime_ms = 0;
+                    if (t->min_base_s == 0 && t->min_inc_s == 0 &&
+                        t->depth == 0 && t->movetime_ms == 0)
+                        continue;
+                    s2->n_go_tc++;
+                }
+            }
+        }
     }
     int hb = (int)jn(j, "hb_ms", 0);
     if (hb >= 100) {

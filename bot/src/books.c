@@ -21,7 +21,24 @@
 
 /* ── low-level GET helpers ───────────────────────────────────────── */
 
+/* Last line of defence for the endpoint bases: a value that is empty or
+ * has no scheme cannot form a usable URL ("%s/cdb.php" would become the
+ * host-less "/cdb.php?..."), so fall back to the compiled-in default.
+ * All the config writers (salmonnet.yml load, pushed cfg bundles, the
+ * GUI's Engine tab) already normalise through salmon_fix_bases(); this
+ * guards the query itself against any writer we missed. */
+static const char *book_base(const char *val, const char *dflt) {
+    return (val && *val && strstr(val, "://")) ? val : dflt;
+}
+
 static JVal *book_get_json(const char *url, const char *token) {
+    if (!http_url_ok(url)) {
+        /* bad config, not a network hiccup — say so instead of the
+         * generic "no response" that points at the network */
+        LOGW("online book: bad URL %.160s (no scheme/host — check the "
+             "book endpoints on the Engine tab)", url);
+        return NULL;
+    }
     char body[65536];
     int tries = g_cfg.engine.online_moves.max_retries + 1;
     int code = -1;
@@ -33,9 +50,9 @@ static JVal *book_get_json(const char *url, const char *token) {
     }
     if (code != 200) {
         if (code == -1)
-            LOGW("online book: no response from %.80s (URL/network failure)", url);
+            LOGW("online book: no response from %.160s (network failure)", url);
         else
-            LOGW("online book: HTTP %d from %.80s", code, url);
+            LOGW("online book: HTTP %d from %.160s", code, url);
         return NULL;
     }
     JVal *j = json_parse(body);
@@ -46,7 +63,8 @@ static JVal *book_get_json(const char *url, const char *token) {
 static JVal *chessdb_action(const char *action, const char *fen) {
     char url[1024];
     const char *pairs[] = { "action", action, "board", fen, "json", "1", NULL };
-    snprintf(url, sizeof url, "%s/cdb.php", g_cfg.salmon.chessdb_base);
+    snprintf(url, sizeof url, "%s/cdb.php",
+             book_base(g_cfg.salmon.chessdb_base, "https://www.chessdb.cn"));
     url_add_params(url, sizeof url, pairs);
     return book_get_json(url, NULL);
 }
@@ -117,7 +135,8 @@ static bool get_cloud_move(const char *fen, bool we_are_white, char *out, size_t
     char mpv[4];
     snprintf(mpv, sizeof mpv, "%d", strcmp(c->move_quality, "good") == 0 ? 5 : 1);
     const char *pairs[] = { "fen", fen, "multiPv", mpv, "variant", "standard", NULL };
-    snprintf(url, sizeof url, "%s/api/cloud-eval", g_cfg.salmon.cloud_base);
+    snprintf(url, sizeof url, "%s/api/cloud-eval",
+             book_base(g_cfg.salmon.cloud_base, "https://lichess.org"));
     url_add_params(url, sizeof url, pairs);
     JVal *j = book_get_json(url, g_cfg.token);
     if (!j) return false;
@@ -177,7 +196,8 @@ static bool get_explorer_move(const char *fen, bool we_are_white, char *out, siz
     const char *src = c->source;
     if (!strcmp(src, "masters")) {
         const char *pairs[] = { "fen", fen, "moves", "100", NULL };
-        snprintf(url, sizeof url, "%s/masters", g_cfg.salmon.explorer_base);
+        snprintf(url, sizeof url, "%s/masters",
+                 book_base(g_cfg.salmon.explorer_base, "https://explorer.lichess.ovh"));
         url_add_params(url, sizeof url, pairs);
     } else if (!strcmp(src, "player")) {
         char player[96];
@@ -186,12 +206,14 @@ static bool get_explorer_move(const char *fen, bool we_are_white, char *out, siz
         const char *pairs[] = { "player", player, "fen", fen, "moves", "100",
                                 "variant", "standard", "recentGames", "0",
                                 "color", we_are_white ? "white" : "black", NULL };
-        snprintf(url, sizeof url, "%s/player", g_cfg.salmon.explorer_base);
+        snprintf(url, sizeof url, "%s/player",
+                 book_base(g_cfg.salmon.explorer_base, "https://explorer.lichess.ovh"));
         url_add_params(url, sizeof url, pairs);
     } else {   /* "lichess" */
         const char *pairs[] = { "fen", fen, "moves", "100", "variant", "standard",
                                 "topGames", "0", "recentGames", "0", NULL };
-        snprintf(url, sizeof url, "%s/lichess", g_cfg.salmon.explorer_base);
+        snprintf(url, sizeof url, "%s/lichess",
+                 book_base(g_cfg.salmon.explorer_base, "https://explorer.lichess.ovh"));
         url_add_params(url, sizeof url, pairs);
     }
 
@@ -291,7 +313,8 @@ static int get_online_egtb(const char *fen, bool suggest, char *out, size_t cap)
     /* lichess tablebase */
     char url[1024];
     const char *pairs[] = { "fen", fen, NULL };
-    snprintf(url, sizeof url, "%s/standard", g_cfg.salmon.tablebase_base);
+    snprintf(url, sizeof url, "%s/standard",
+             book_base(g_cfg.salmon.tablebase_base, "https://tablebase.lichess.ovh"));
     url_add_params(url, sizeof url, pairs);
     JVal *j = book_get_json(url, g_cfg.token);
     if (!j) return -3;

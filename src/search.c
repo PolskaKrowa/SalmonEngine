@@ -650,6 +650,17 @@ bool time_up(SearchInfo *si) {
     if (si->limits->ponder) return si->limits->stop;
     if (si->limits->infinite) return si->limits->stop;
     if (si->limits->stop)     return true;
+    /* Node limit: stop once this thread's cumulative share is reached.
+     * g_thread_nodes is reset once per `go` and updated every 2048 nodes,
+     * so it is cumulative across ID iterations (si->nodes resets every
+     * iteration and cannot be used).  With N threads each gets nodes/N,
+     * so the fleet-wide total lands on the requested limit. */
+    if (si->limits->nodes > 0) {
+        int nt = g_num_threads > 0 ? g_num_threads : 1;
+        uint64_t share = (uint64_t)si->limits->nodes / (uint64_t)nt;
+        if (share < 1) share = 1;
+        if (g_thread_nodes[si->thread_id].count >= share) return true;
+    }
     if (si->max_time_ms <= 0) return false;
     long elapsed = now_ms() - si->start_time_ms;
     return elapsed >= si->max_time_ms;
@@ -1985,6 +1996,13 @@ void search(Board *b, SearchLimits *lim) {
         max_time_ms = lim->movetime;
         if (allotted_ms < 1) allotted_ms = 1;
     } else if (lim->depth > 0) {
+        allotted_ms = 0;
+        max_time_ms = 0;
+    } else if (lim->nodes > 0) {
+        /* node-limited only: no time budget — time_up() stops the
+         * search at the node limit (falling through to the wtime
+         * branch would slap a default 2s hard cap on a bare `go
+         * nodes N`) */
         allotted_ms = 0;
         max_time_ms = 0;
     } else {

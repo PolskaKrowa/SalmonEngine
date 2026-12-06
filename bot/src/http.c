@@ -49,6 +49,10 @@ static bool url_wellformed(const char *url) {
     return h[0] && h[0] != '/' && h[0] != '?';
 }
 
+/* public wrapper: lets callers tell a malformed URL (bad config) apart
+ * from a transport failure without spawning curl first */
+bool http_url_ok(const char *url) { return url_wellformed(url); }
+
 int http_request(const char *method, const char *url, const char *token,
                  char *const *form_fields, char *resp_body, size_t resp_cap,
                  int total_timeout_ms) {

@@ -10,6 +10,12 @@
 Config g_cfg;
 char g_my_username[64];
 
+/* lichess's game speeds in SalmonCfg.go_speed[] order (game.c resolves
+ * a game's slot from gameFull "speed" / perf name / the initial clock) */
+const char *const go_speed_names[GO_SPEED_N] = {
+    "bullet", "blitz", "rapid", "classical", "correspondence"
+};
+
 /* helpers ---------------------------------------------------------------- */
 
 static void sset(char *dst, size_t cap, const YNode *n, const char *key,
@@ -205,6 +211,9 @@ static void defaults(void) {
     s->analysis_movetime_ms = 1000;
     s->accept_draw_when_losing_cp = 600;
     s->summary_on_finish = true;
+    /* go-command policy: all zeroed by the memset = policy off, i.e. the
+     * clock-aware budget plus config.yml's engine.go_commands only
+     * (everything set through the GUI's Engine tab / salmonnet.yml) */
 }
 
 /* per-section loaders ----------------------------------------------------- */
@@ -509,6 +518,47 @@ const char *cfg_engine_path(void) {
     if (stat(path, &st) == 0 && (st.st_mode & S_IXUSR) && !S_ISDIR(st.st_mode))
         return path;
     return g_cfg.salmon.engine_path;
+}
+
+/* Normalise the four external-service base URLs in g_cfg.salmon.
+ *
+ * Every writer funnels through here: salmonnet.yml loads, cfg bundles
+ * pushed over the mesh, and the GUI's Engine tab.  A blank field must
+ * never reach books.c: "%s/cdb.php" with an empty base becomes the
+ * path-only "/cdb.php?...", which curl rejects ("No host part in the
+ * URL") and the bot logs as "no response from /cdb.php?...". */
+void salmon_fix_bases(void) {
+    static const struct { const char *name, *dflt; } dflt[4] = {
+        { "chessdb_base",   "https://www.chessdb.cn" },
+        { "tablebase_base", "https://tablebase.lichess.ovh" },
+        { "explorer_base",  "https://explorer.lichess.ovh" },
+        { "cloud_base",     "https://lichess.org" },
+    };
+    char *const buf[4] = {
+        g_cfg.salmon.chessdb_base, g_cfg.salmon.tablebase_base,
+        g_cfg.salmon.explorer_base, g_cfg.salmon.cloud_base,
+    };
+    enum { BASE_CAP = sizeof g_cfg.salmon.chessdb_base };   /* all four are [192] */
+    _Static_assert(sizeof g_cfg.salmon.tablebase_base == BASE_CAP &&
+                   sizeof g_cfg.salmon.explorer_base  == BASE_CAP &&
+                   sizeof g_cfg.salmon.cloud_base     == BASE_CAP,
+                   "the four base fields must stay the same size");
+    for (int i = 0; i < 4; i++) {
+        char *b = buf[i];
+        size_t l = strlen(b);
+        while (l > 0 && b[l - 1] == '/') b[--l] = '\0';   /* strip trailing '/' */
+        if (l == 0) {
+            /* empty: fall back to the compiled-in default rather than
+             * poisoning every request with a host-less URL */
+            snprintf(b, BASE_CAP, "%s", dflt[i].dflt);
+            LOGW("salmon: %s empty — using the default %s", dflt[i].name, dflt[i].dflt);
+        } else if (!strstr(b, "://")) {
+            char tmp[BASE_CAP];
+            snprintf(tmp, sizeof tmp, "http://%s", b);
+            snprintf(b, BASE_CAP, "%s", tmp);
+            LOGW("salmon: %s has no scheme — repaired to %s", dflt[i].name, b);
+        }
+    }
 }
 
 /* ── YAML emitter — the GUI's "Save" writes config.yml from g_cfg ──────

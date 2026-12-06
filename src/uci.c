@@ -201,25 +201,39 @@ static void handle_go(Board *b, const char *line) {
 
     memset(&g_limits, 0, sizeof(g_limits));
 
-    g_limits.depth = 32; // default search limit to prevent overcomputation
+    /* Default depth cap only for a bare `go`.  When the caller supplies
+     * any explicit control — movetime, wtime/btime, nodes, infinite,
+     * ponder or its own depth — those are the limits, full stop: the
+     * old blanket depth-32 cap silently truncated `go movetime N`
+     * searches at depth 32 no matter how much time the caller budgeted
+     * (and `go nodes N` was parsed but ignored entirely). */
+    g_limits.depth = 32;
+    bool have_depth = false, have_control = false;
 
     const char *p = line;
     while (*p) {
         while (*p == ' ') p++;
         if (!*p) break;
 
-        if      (strncmp(p, "depth",    5) == 0) { p += 5; g_limits.depth    = atoi(p); }
-        else if (strncmp(p, "movetime", 8) == 0) { p += 8; g_limits.movetime = atoi(p); }
-        else if (strncmp(p, "wtime",    5) == 0) { p += 5; g_limits.wtime    = atoi(p); }
-        else if (strncmp(p, "btime",    5) == 0) { p += 5; g_limits.btime    = atoi(p); }
+        if      (strncmp(p, "depth",    5) == 0) { p += 5; g_limits.depth    = atoi(p);   have_depth = true; }
+        else if (strncmp(p, "movetime", 8) == 0) { p += 8; g_limits.movetime = atoi(p);   have_control = true; }
+        else if (strncmp(p, "nodes",    5) == 0) { p += 5; g_limits.nodes    = atoll(p);  have_control = true; }
+        else if (strncmp(p, "wtime",    5) == 0) { p += 5; g_limits.wtime    = atoi(p);   have_control = true; }
+        else if (strncmp(p, "btime",    5) == 0) { p += 5; g_limits.btime    = atoi(p);   have_control = true; }
         else if (strncmp(p, "winc",     4) == 0) { p += 4; g_limits.winc     = atoi(p); }
         else if (strncmp(p, "binc",     4) == 0) { p += 4; g_limits.binc     = atoi(p); }
-        else if (strncmp(p, "infinite", 8) == 0) { p += 8; g_limits.infinite = true; }
-        else if (strncmp(p, "ponder",   6) == 0) { p += 6; g_limits.ponder   = true; }
+        else if (strncmp(p, "infinite", 8) == 0) { p += 8; g_limits.infinite = true;     have_control = true; }
+        else if (strncmp(p, "ponder",   6) == 0) { p += 6; g_limits.ponder   = true;     have_control = true; }
         else { while (*p && *p != ' ') p++; continue; }
 
         while (*p && *p != ' ') p++;
     }
+
+    /* no depth of our own and some other explicit limit: run on the
+     * caller's limits alone (depth 0 = iterative deepening to the
+     * internal ceiling, bounded by time/nodes in time_up()) */
+    if (!have_depth && have_control)
+        g_limits.depth = 0;
 
     /* For ponder or infinite, run in a thread so we can receive
      * ponderhit/stop.  For normal searches, also run in a thread so

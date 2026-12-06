@@ -104,17 +104,45 @@ int http_request(const char *method, const char *url, const char *token,
     pid_t pid = spawn_capture(argv, &fd);
     if (pid < 0) return -1;
 
-    /* Read all output (curl exit closes the pipe). */
+    /* Read ALL output until curl exits (its exit closes the pipe).
+     * A body bigger than `out` is truncated for the caller but still
+     * drained to the end: curl's -w write-out ("\n__HTTP__<code>") is
+     * the very last thing written, so a small rolling tail window always
+     * ends up holding it.  The old code stopped reading the moment `out`
+     * filled up, lost the write-out and reported HTTP -1 — and one
+     * oversized response is enough: /api/bot/online?nb=512 alone is
+     * ~300KB of NDJSON. */
     size_t got = 0;
     char   out[262144];
+    char   tail[64];               /* rolling window of the final bytes */
+    size_t tail_len = 0;
+    bool   truncated = false;
     for (;;) {
         struct pollfd pf = { .fd = fd, .events = POLLIN };
         int rc = poll(&pf, 1, total_timeout_ms + 2000);
         if (rc == 0) { kill(pid, SIGKILL); waitpid(pid, NULL, 0); close(fd); return -1; }
-        ssize_t r = read(fd, out + got, sizeof out - got - 1);
+        if (rc < 0) {
+            if (errno == EINTR) continue;
+            break;                  /* poll error: treat like EOF */
+        }
+        char chunk[16384];
+        ssize_t r = read(fd, chunk, sizeof chunk);
         if (r > 0) {
-            got += (size_t)r;
-            if (got >= sizeof out - 1) break;
+            /* keep the head of the body for the caller */
+            size_t store = (size_t)r;
+            if (got + store > sizeof out - 1) store = sizeof out - 1 - got;
+            if (store > 0) memcpy(out + got, chunk, store);
+            if (store < (size_t)r) truncated = true;
+            got += store;
+            /* and the final bytes (the write-out marker lives there) */
+            size_t keep = (size_t)r < sizeof tail ? (size_t)r : sizeof tail;
+            if (tail_len + keep > sizeof tail) {
+                size_t drop = tail_len + keep - sizeof tail;
+                memmove(tail, tail + drop, tail_len - drop);
+                tail_len -= drop;
+            }
+            memcpy(tail + tail_len, chunk + (size_t)r - keep, keep);
+            tail_len += keep;
         } else if (r == 0) {
             break;
         } else if (errno == EINTR) {
@@ -127,20 +155,34 @@ int http_request(const char *method, const char *url, const char *token,
     waitpid(pid, NULL, 0);
     out[got] = '\0';
 
-    /* find trailing __HTTP__code line */
-    char *mark = (got > 0) ? strrchr(out, '\n') : NULL;
-    /* out ends with "\n__HTTP__200" (no trailing newline from -w? curl appends
-     * exactly the -w string, so the last line is "__HTTP__200" possibly with
-     * a preceding \n).  Locate the marker anywhere at the tail. */
+    /* find the __HTTP__<code> write-out: at the end of the body when it
+     * all fit in `out` (strip it there), or in the tail window of a
+     * truncated body */
+    int code = -1;
     char *w = NULL;
-    for (char *p = out + strlen(out); p > out; p--) {
-        if (strncmp(p - 1, "__HTTP__", 8) == 0) { w = p - 1; break; }
+    if (!truncated) {
+        for (char *p = out + got; p > out; p--) {
+            if (strncmp(p - 1, "__HTTP__", 8) == 0) { w = p - 1; break; }
+        }
     }
-    if (!w) return -1;
-    int code = atoi(w + 8);
-    /* body = everything before the marker, minus its leading newline */
-    if (w > out && w[-1] == '\n') w[-1] = '\0'; else w[0] = '\0';
-    (void)mark;
+    if (w) {
+        code = atoi(w + 8);
+        /* body = everything before the marker, minus its leading newline */
+        if (w > out && w[-1] == '\n') w[-1] = '\0'; else w[0] = '\0';
+    } else if (truncated) {
+        /* digits may end exactly at the window's end (no trailing NUL) */
+        for (size_t i = tail_len; i >= 8; i--) {
+            if (memcmp(tail + i - 8, "__HTTP__", 8) == 0) {
+                char digits[4] = {0};
+                for (int d = 0; d < 3 && i + d < tail_len; d++)
+                    if (isdigit((unsigned char)tail[i + d]))
+                        digits[d] = tail[i + d];
+                code = atoi(digits);
+                break;
+            }
+        }
+    }
+    if (code < 0) return -1;   /* curl died before its write-out */
     if (resp_body && resp_cap > 0) {
         snprintf(resp_body, resp_cap, "%s", out);
     }

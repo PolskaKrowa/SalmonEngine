@@ -21,6 +21,8 @@ analysis_depth: 12
 analysis_movetime_ms: 1000
 accept_draw_when_losing_cp: 600
 
-# No allowlist configured — open enrolment: any worker
-# that proves possession of the network key may join.
-# Add workers from the GUI's Workers tab.
+# Authorised workers (empty list would mean open enrolment:
+# any node_id with a valid key proof is accepted).
+workers:
+  - id: beta
+    note: laptop

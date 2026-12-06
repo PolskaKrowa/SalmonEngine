@@ -617,7 +617,9 @@ static void scan_ongoing_games(void) {
 /* ─────────────────────────────────────────────────────────────────── */
 /* matchmaking (challenge other bots when idle)                         */
 
-static long g_last_matchmaking_ms = 0;
+static long g_last_matchmaking_ms = 0;   /* last round that fired */
+static long g_mm_retry_ms     = 0;      /* error backoff: earliest next try */
+static int  g_mm_fails        = 0;      /* consecutive failed rounds */
 
 static void matchmaking_tick(void) {
     MatchmakingCfg *m = &g_cfg.matchmaking;
@@ -628,13 +630,27 @@ static void matchmaking_tick(void) {
     long idle_needed = (long)m->challenge_timeout * 60 * 1000;
     long now = now_ms();
     if (g_last_matchmaking_ms == 0) { g_last_matchmaking_ms = now; return; }
+    if (now < g_mm_retry_ms) return;     /* backing off after errors */
     if (now - g_last_matchmaking_ms < idle_needed) return;
 
     /* pick a random online bot: GET /api/bot/online?nb=512 — NDJSON,
-     * one user object per line (the old /api/bot/users path is not real) */
+     * one user object per line (the old /api/bot/users path is not real).
+     * The full list can exceed the body buffer (~300KB); http_request
+     * then truncates it to its head but still reports the status code. */
     char body[262144];
     int code = lichess_get("/api/bot/online?nb=512", body, sizeof body);
-    if (code != 200) { LOGW("matchmaking: /api/bot/online -> HTTP %d", code); return; }
+    if (code != 200) {
+        /* The old code returned here without scheduling anything, so the
+         * idle window stayed open and every main-loop pass (~200ms) hit the
+         * endpoint and WARNed — spamming the console.  Back off instead. */
+        if (g_mm_fails < 8) g_mm_fails++;
+        long backoff_s = 60L << g_mm_fails;
+        if (backoff_s > 900) backoff_s = 900;
+        g_mm_retry_ms = now + backoff_s * 1000;
+        LOGW("matchmaking: /api/bot/online -> HTTP %d (next try in %lds)",
+             code, backoff_s);
+        return;
+    }
 
     JVal *bots[512];
     int n_bots = 0;
@@ -652,7 +668,7 @@ static void matchmaking_tick(void) {
 
     /* my rating for the chosen perf (approximate with blitz) */
     int my_rating = cfg_perf_rating("blitz");
-    if (my_rating < 0) my_rating = 1500;
+    if (my_rating <= 0) my_rating = 1500;   /* unknown: don't gate on it */
 
     int tries = 0;
     while (tries++ < 10 && n_bots > 0) {
@@ -692,6 +708,7 @@ static void matchmaking_tick(void) {
         break;
     }
     for (int i = 0; i < n_bots; i++) json_free(bots[i]);
+    g_mm_fails = 0;              /* the round succeeded */
     g_last_matchmaking_ms = now;
 }
 
@@ -716,7 +733,12 @@ static bool fetch_my_profile(bool *is_bot, bool *auth_rejected) {
                 for (JVal *p = perfs->child; p && n < 8; p = p->next) {
                     if (!p->key) continue;
                     snprintf(g_cfg.perf_names[n], sizeof g_cfg.perf_names[n], "%s", p->key);
-                    g_cfg.perf_ratings[n++] = (int)j_getn(perfs, p->key);
+                    /* p is the perf's sub-object ({"rating":..,"games":..});
+                     * j_getn(perfs, p->key) would read the object itself and
+                     * always yield 0, so my_rating was 0 on real lichess and
+                     * matchmaking's rating-difference filter rejected all
+                     * candidates without a word */
+                    g_cfg.perf_ratings[n++] = (int)j_getn(p, "rating");
                 }
             }
             *is_bot = (t && strcmp(t, "BOT") == 0);

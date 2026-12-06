@@ -1,13 +1,16 @@
 # SalmonBot — lichess gateway for salmonengine, ZeroMQ-meshed.
 #
 # Usage:  make            build ./salmonbot
-#         make check      compile-only sanity pass
+#         make check     compile-only sanity pass
 #
 # Dependencies:
 #   - pthread, libm (always)
 #   - libzmq  (runtime libzmq.so.5 is enough; install libzmq3-dev for headers)
 #   - curl CLI on PATH (used as an HTTP subprocess)
 #   - The engine's own board library (../src/board.c, bitboard.c, movegen.c)
+#   - OPTIONAL: FLTK 1.3 (fltk-config) — builds the master's GUI.
+#     Without FLTK the master still runs headless (console log only).
+#     Override the detection with FLTK_CONFIG=/path/to/fltk-config.
 #
 # ZeroMQ detection: pkg-config first, then -lzmq, then any libzmq.so.5
 # found on the library path, then a path you pass via LIBZMQ=/path/to/libzmq.so.
@@ -15,12 +18,12 @@
 CFLAGS  ?= -O2 -g -std=c11 -Wall -Wextra -pthread
 LDFLAGS := -pthread
 
-SRC     := src/main.c src/config.c src/yaml.c src/util.c src/json.c src/http.c \
-	    src/uci.c src/chess.c src/classify.c src/books.c src/pgkey.c \
-	    src/game.c src/mesh.c \
-	    ../src/board.c ../src/bitboard.c ../src/movegen.c
-OBJ     := $(SRC:.c=.o)
-INC     := -Isrc -I../include
+SRC := src/main.c src/config.c src/netcfg.c src/sha256.c src/yaml.c \
+        src/util.c src/json.c src/http.c src/uci.c src/chess.c src/classify.c \
+        src/books.c src/pgkey.c src/game.c src/mesh.c \
+        ../src/board.c ../src/bitboard.c ../src/movegen.c
+OBJ := $(SRC:.c=.o)
+INC := -Isrc -I../include
 
 # ── ZeroMQ linkage detection ─────────────────────────────────────────
 ZMQ_PC   := $(shell pkg-config --libs libzmq 2>/dev/null)
@@ -40,16 +43,48 @@ else
   ZMQ_LIB := $(ZMQ_TRY)
 endif
 
+# ── FLTK (optional): the master's GUI ────────────────────────────────
+# Detect via FLTK_CONFIG=<path> (make or environment), then fltk-config
+# on PATH, then the usual local-prefix installs.
+FLTK_CONFIG := $(if $(FLTK_CONFIG),$(FLTK_CONFIG),$(shell which fltk-config 2>/dev/null))
+ifeq ($(FLTK_CONFIG),)
+  FLTK_CONFIG := $(firstword $(wildcard /usr/local/bin/fltk-config \
+                                      $(HOME)/fltk/bin/fltk-config \
+                                      $(HOME)/fltk-install/bin/fltk-config))
+endif
+
+ifneq ($(FLTK_CONFIG),)
+  DEFINES     := -DSALMONBOT_HAVE_GUI
+  GUI_CXXFLAGS := $(shell $(FLTK_CONFIG) --cxxflags) -DSALMONBOT_HAVE_GUI
+  GUI_LDFLAGS  := $(shell $(FLTK_CONFIG) --ldflags --use-images) -lstdc++
+  SRC += src/gui.cxx
+  OBJ += src/gui.o
+  $(info FLTK found: $(FLTK_CONFIG) — building the master GUI)
+else
+  DEFINES     := -DSALMONBOT_NO_GUI
+  GUI_CXXFLAGS := -DSALMONBOT_NO_GUI
+  GUI_LDFLAGS  :=
+  $(info FLTK not found — the master will run headless (GUI optional))
+endif
+
 all: salmonbot
 
 salmonbot: $(OBJ)
-	$(CC) $(CFLAGS) -o $@ $(OBJ) $(LDFLAGS) $(ZMQ_LIB) -lm
+	$(CC) $(CFLAGS) -o $@ $(OBJ) $(LDFLAGS) $(ZMQ_LIB) $(GUI_LDFLAGS) -lm
 
 %.o: %.c
-	$(CC) $(CFLAGS) $(INC) -c -o $@ $<
+	$(CC) $(CFLAGS) $(DEFINES) $(INC) -c -o $@ $<
 
+# gui.cxx is C++ (FLTK); the rest is C11
+src/gui.o: src/gui.cxx src/gui.h src/bot.h src/netcfg.h src/xpm_icons.h
+	$(CXX) $(CXXFLAGS) $(GUI_CXXFLAGS) $(INC) -c -o $@ $<
+
+# syntax-only pass compiles the C sources plus the GUI when available
 check: $(SRC)
-	$(CC) $(CFLAGS) $(INC) -fsyntax-only $(SRC)
+	$(CC) $(CFLAGS) $(DEFINES) $(INC) -fsyntax-only $(SRC)
+ifneq ($(FLTK_CONFIG),)
+	$(CXX) $(CXXFLAGS) $(GUI_CXXFLAGS) $(INC) -fsyntax-only src/gui.cxx
+endif
 
 clean:
 	rm -f salmonbot $(OBJ)

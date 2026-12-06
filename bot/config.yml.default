@@ -2,9 +2,10 @@
 #
 # The schema, key names and semantics follow upstream config.yml.default
 # (token / engine / online_moves / challenge / correspondence / greeting /
-# matchmaking).  Extra SalmonBot-only keys live under `salmon:` at the
-# bottom — upstream lichess-bot would ignore them; likewise SalmonBot
-# ignores keys it does not implement (local syzygy/gaviota TBs, overrides).
+# matchmaking).  This file covers the lichess-bot-compatible part only;
+# the SalmonNet network settings live in the master's GUI / salmonnet.yml
+# (see the note at the bottom).  Keys this bot does not implement (local
+# syzygy/gaviota TBs, overrides) are parsed tolerantly and ignored.
 
 token: "xxxxxxxxxxxxxxxx"          # Lichess OAuth2 token (bot:play,
                                    # challenge:accept, challenge:decline).
@@ -156,40 +157,15 @@ matchmaking:
 # pgn_directory: "game_records"   # Save finished games as PGN files.
 # pgn_file_grouping: "game"
 
-# ── SalmonBot extensions (ignored by upstream lichess-bot) ─────────
-salmon:
-  node_id: alpha                   # Unique per machine; lowest id = leader
-  peer_id: beta                   # The OTHER machine's node_id — set it on
-                                   # both machines: it fences split-brain (a
-                                   # broken mesh can no longer make both nodes
-                                   # open the same account's event stream)
-  mesh_listen: "tcp://0.0.0.0:5555" # This machine's ZeroMQ ROUTER bind
-  mesh_peer: ""                    # The other machine's bind, e.g.
-                                   # tcp://beta.lan:5555 ("" = run solo)
-  partition: true                  # Hand games to the peer when less loaded
-  max_games_per_node: 8            # Per-machine game cap
-  hb_interval_ms: 5000
-  peer_timeout_ms: 15000
-
-  # engine binary override if engine.dir/name doesn't resolve:
-  engine_path: "../build-avx512/src/engine"
-
-  # online-book endpoints (defaults = upstream hosts; point at a local
-  # mock for tests, or mirrors if you run your own)
-  chessdb_base: "https://www.chessdb.cn"
-  tablebase_base: "https://tablebase.lichess.ovh"
-  explorer_base: "https://explorer.lichess.ovh"
-  cloud_base: "https://lichess.org"
-
-  # in-game chat commands: !nps !eval !togglehelp !ping !about !help
-  chat_commands_enabled: true
-
-  # move-quality coaching (per game via !togglehelp)
-  annotate_default: false
-  analysis_depth: 12
-  analysis_movetime_ms: 1000
-  accept_draw_when_losing_cp: 600  # 0 = never auto-accept draw offers
-  summary_on_finish: true
-
-  # log_file: "/var/log/salmonbot.log"
-  # token_file: "/etc/salmonbot/token"    # secret kept out of the config
+# ──────────────────────────────────────────────────────────────────────
+# NOTE: there is no `salmon:` section anymore.
+#
+# The distributed-network settings (listen endpoint, network key,
+# authorised workers, heartbeats, per-worker limits) and the engine
+# book endpoints / coaching knobs are configured in the master's GUI
+# (SalmonNet Console) and stored in salmonnet.yml — see README.md.
+#
+#   salmonbot --master            run the network master with the GUI
+#   salmonbot --worker ...        run a worker (needs no config file at
+#                                 all; it receives everything from the
+#                                 master after authentication)

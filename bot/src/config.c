@@ -191,11 +191,10 @@ static void defaults(void) {
 
     SalmonCfg *s = &g_cfg.salmon;
     snprintf(s->node_id, sizeof s->node_id, "%s", "node-1");
-    s->partition = true;
     s->max_games_per_node = 8;
     s->hb_interval_ms = 5000;
     s->peer_timeout_ms = 15000;
-    snprintf(s->engine_path, sizeof s->engine_path, "%s", "../build-avx512/src/engine");
+    s->engine_path[0] = '\0';   /* only set with --engine-path now */
     snprintf(s->chessdb_base, sizeof s->chessdb_base, "%s", "https://www.chessdb.cn");
     snprintf(s->tablebase_base, sizeof s->tablebase_base, "%s", "https://tablebase.lichess.ovh");
     snprintf(s->explorer_base, sizeof s->explorer_base, "%s", "https://explorer.lichess.ovh");
@@ -405,54 +404,8 @@ static void load_matchmaking(MatchmakingCfg *m, const YNode *n) {
     load_block_list(y_get(n, "block_list"), m->block_list, 64, &m->n_block_list);
 }
 
-static void load_salmon(SalmonCfg *s, const YNode *n) {
-    if (!n) return;
-    sset(s->node_id, sizeof s->node_id, n, "node_id", s->node_id);
-    sset(s->peer_id, sizeof s->peer_id, n, "peer_id", s->peer_id);
-    sset(s->mesh_listen, sizeof s->mesh_listen, n, "mesh_listen", s->mesh_listen);
-    sset(s->mesh_peer, sizeof s->mesh_peer, n, "mesh_peer", s->mesh_peer);
-    if (s->mesh_listen[0] == '\0') s->partition = false;
-    else s->partition = y_getb(n, "partition", s->partition);
-    s->max_games_per_node = iget(n, "max_games_per_node", s->max_games_per_node);
-    s->hb_interval_ms = iget(n, "hb_interval_ms", s->hb_interval_ms);
-    s->peer_timeout_ms = iget(n, "peer_timeout_ms", s->peer_timeout_ms);
-    sset(s->engine_path, sizeof s->engine_path, n, "engine_path", s->engine_path);
-    sset(s->log_file, sizeof s->log_file, n, "log_file", "");
-    sset(s->chessdb_base, sizeof s->chessdb_base, n, "chessdb_base", s->chessdb_base);
-    sset(s->tablebase_base, sizeof s->tablebase_base, n, "tablebase_base", s->tablebase_base);
-    sset(s->explorer_base, sizeof s->explorer_base, n, "explorer_base", s->explorer_base);
-    sset(s->cloud_base, sizeof s->cloud_base, n, "cloud_base", s->cloud_base);
-    sset(s->token_file, sizeof s->token_file, n, "token_file", "");
-    s->chat_commands_enabled = y_getb(n, "chat_commands_enabled", s->chat_commands_enabled);
-    s->annotate_default = y_getb(n, "annotate_default", s->annotate_default);
-    s->analysis_depth = iget(n, "analysis_depth", s->analysis_depth);
-    s->analysis_movetime_ms = iget(n, "analysis_movetime_ms", s->analysis_movetime_ms);
-    s->accept_draw_when_losing_cp = iget(n, "accept_draw_when_losing_cp",
-                                         s->accept_draw_when_losing_cp);
-    s->summary_on_finish = y_getb(n, "summary_on_finish", s->summary_on_finish);
-}
-
-/* online-book endpoint repair: strip a trailing '/', fall back to the
- * built-in host when explicitly emptied, and add http:// when the scheme
- * is missing.  books.c concatenates base + "/cdb.php" etc., so a
- * host-less base produces "/cdb.php?..." which curl rejects with
- * "No host part in the URL" — this keeps that from ever escaping. */
-static void normalize_base(char *base, size_t cap, const char *key,
-                            const char *dflt) {
-    size_t l = strlen(base);
-    while (l > 0 && base[l-1] == '/') base[--l] = '\0';
-    if (l == 0) {
-        snprintf(base, cap, "%s", dflt);
-        LOGW("salmon.%s is empty in config.yml — using default %s", key, dflt);
-        return;
-    }
-    if (!strstr(base, "://")) {
-        char tmp[192];
-        snprintf(tmp, sizeof tmp, "http://%s", base);
-        snprintf(base, cap, "%s", tmp);
-        LOGW("salmon.%s has no scheme — repaired to %s", key, base);
-    }
-}
+/* the old `salmon:` loader is gone — those settings moved to the
+ * master's GUI / salmonnet.yml (see netcfg.c) */
 
 /* main entry -------------------------------------------------------------- */
 
@@ -512,40 +465,21 @@ bool cfg_load(const char *path, char *err, size_t errcap) {
     }
 
     load_matchmaking(&g_cfg.matchmaking, y_get(root, "matchmaking"));
-    load_salmon(&g_cfg.salmon, y_get(root, "salmon"));
 
-    /* repair/derive the online-book endpoints (no-ops when already healthy;
-     * defaults() pre-filled them, so this only fires on odd YAML values) */
-    {
-        SalmonCfg *s = &g_cfg.salmon;
-        normalize_base(s->chessdb_base,    sizeof s->chessdb_base,
-                       "chessdb_base",    "https://www.chessdb.cn");
-        normalize_base(s->tablebase_base, sizeof s->tablebase_base,
-                       "tablebase_base",  "https://tablebase.lichess.ovh");
-        normalize_base(s->explorer_base,  sizeof s->explorer_base,
-                       "explorer_base",   "https://explorer.lichess.ovh");
-        normalize_base(s->cloud_base,     sizeof s->cloud_base,
-                       "cloud_base",      "https://lichess.org");
-    }
+    /* the old `salmon:` section is gone from config.yml: those settings
+     * live in the master's GUI (salmonnet.yml) now — refuse the old
+     * config loudly instead of silently ignoring the keys */
+    if (y_get(root, "salmon"))
+        LOGW("config.yml still has a `salmon:` section — it moved to the "
+             "master's GUI (salmonnet.yml) and is ignored here");
 
     yaml_free(root);
 
-    /* token from file (salmon extension, keeps secrets out of configs) */
-    if (!g_cfg.token[0] && g_cfg.salmon.token_file[0]) {
-        char *t = read_file_all(g_cfg.salmon.token_file);
-        if (t) { str_trim(t); snprintf(g_cfg.token, sizeof g_cfg.token, "%s", t); free(t); }
-    }
-
     if (!g_cfg.token[0]) {
-        snprintf(err, errcap, "no token configured (token: ... in config.yml)");
-        return false;
-    }
-    if (g_cfg.salmon.peer_id[0] &&
-        strcmp(g_cfg.salmon.peer_id, g_cfg.salmon.node_id) == 0) {
-        snprintf(err, errcap,
-                 "salmon.peer_id ('%s') must be the OTHER machine's node_id, "
-                 "not this one's — fix one of the two configs",
-                 g_cfg.salmon.node_id);
+        /* not fatal: a master without a token still opens its GUI, and a
+         * worker receives its token from the master */
+        snprintf(err, errcap, "no token configured (token: ... in config.yml "
+                 "— or set it in the master's GUI)");
         return false;
     }
     if (g_cfg.engine.go_commands.movetime > 0 && g_cfg.engine.go_commands.movetime < 1)
@@ -575,4 +509,183 @@ const char *cfg_engine_path(void) {
     if (stat(path, &st) == 0 && (st.st_mode & S_IXUSR) && !S_ISDIR(st.st_mode))
         return path;
     return g_cfg.salmon.engine_path;
+}
+
+/* ── YAML emitter — the GUI's "Save" writes config.yml from g_cfg ──────
+ * Only the lichess-bot-compatible keys round-trip; SalmonNet settings
+ * go to salmonnet.yml (netcfg.c).  Values are simple scalars, so plain
+ * %-printing with quoting is safe for the subset this program parses. */
+
+static void ystr(FILE *f, const char *key, const char *val) {
+    fprintf(f, "%s: \"%s\"\n", key, val);
+}
+static void ybool(FILE *f, const char *key, bool v) {
+    fprintf(f, "%s: %s\n", key, v ? "true" : "false");
+}
+static void yint(FILE *f, const char *key, int v) {
+    fprintf(f, "%s: %d\n", key, v);
+}
+
+bool cfg_save_yaml(const char *path) {
+    FILE *f = fopen(path, "w");
+    if (!f) {
+        LOGW("config: cannot write '%s' (%s)", path, strerror(errno));
+        return false;
+    }
+    const Config *c = &g_cfg;
+    const EngineCfg *e = &c->engine;
+    const ChallengeCfg *ch = &c->challenge;
+    const MatchmakingCfg *m = &c->matchmaking;
+
+    fprintf(f,
+        "# config.yml — SalmonBot lichess settings.\n"
+        "# Written by the master's GUI; the SalmonNet network settings live\n"
+        "# in salmonnet.yml (Workers tab of the GUI).\n\n");
+    ystr(f, "token", c->token);
+    ystr(f, "url", c->url);
+
+    fprintf(f, "\nengine:\n");
+    ystr(f, "  dir", e->dir);
+    ystr(f, "  name", e->name);
+    ystr(f, "  working_dir", e->working_dir);
+    ystr(f, "  protocol", e->protocol);
+    ybool(f, "  ponder", e->ponder);
+
+    fprintf(f, "\n  polyglot:\n");
+    ybool(f, "    enabled", e->polyglot.enabled);
+    if (e->polyglot.n_books > 0) {
+        fprintf(f, "    book:\n      standard:\n");
+        for (int i = 0; i < e->polyglot.n_books; i++)
+            fprintf(f, "        - \"%s\"\n", e->polyglot.books[i]);
+    }
+    fprintf(f, "    min_weight: %.4f\n", e->polyglot.min_weight);
+    fprintf(f, "    selection: \"%s\"\n",
+            e->polyglot.selection == 0 ? "weighted_random" :
+            e->polyglot.selection == 1 ? "uniform_random" : "best_move");
+    yint(f, "    max_depth", e->polyglot.max_depth);
+    fprintf(f, "    normalization: \"%s\"\n",
+            e->polyglot.normalization == 1 ? "sum" :
+            e->polyglot.normalization == 2 ? "max" : "none");
+
+    fprintf(f, "\n  draw_or_resign:\n");
+    ybool(f, "    resign_enabled", e->draw_or_resign.resign_enabled);
+    yint(f, "    resign_score", e->draw_or_resign.resign_score);
+    ybool(f, "    resign_for_egtb_minus_two", e->draw_or_resign.resign_for_egtb_minus_two);
+    yint(f, "    resign_moves", e->draw_or_resign.resign_moves);
+    ybool(f, "    offer_draw_enabled", e->draw_or_resign.offer_draw_enabled);
+    yint(f, "    offer_draw_score", e->draw_or_resign.offer_draw_score);
+    ybool(f, "    offer_draw_for_egtb_zero", e->draw_or_resign.offer_draw_for_egtb_zero);
+    yint(f, "    offer_draw_moves", e->draw_or_resign.offer_draw_moves);
+    yint(f, "    offer_draw_pieces", e->draw_or_resign.offer_draw_pieces);
+
+    fprintf(f, "\n  online_moves:\n");
+    yint(f, "    max_out_of_book_moves", e->online_moves.max_out_of_book_moves);
+    yint(f, "    max_retries", e->online_moves.max_retries);
+    yint(f, "    max_depth", e->online_moves.max_depth);
+    fprintf(f, "    chessdb_book:\n");
+    ybool(f, "      enabled", e->online_moves.chessdb_book.enabled);
+    yint(f, "      min_time", e->online_moves.chessdb_book.min_time);
+    yint(f, "      max_time", e->online_moves.chessdb_book.max_time);
+    ystr(f, "      move_quality", e->online_moves.chessdb_book.move_quality);
+    yint(f, "      min_depth", e->online_moves.chessdb_book.min_depth);
+    fprintf(f, "    lichess_cloud_analysis:\n");
+    ybool(f, "      enabled", e->online_moves.lichess_cloud_analysis.enabled);
+    yint(f, "      min_time", e->online_moves.lichess_cloud_analysis.min_time);
+    yint(f, "      max_time", e->online_moves.lichess_cloud_analysis.max_time);
+    ystr(f, "      move_quality", e->online_moves.lichess_cloud_analysis.move_quality);
+    yint(f, "      max_score_difference", e->online_moves.lichess_cloud_analysis.max_score_difference);
+    yint(f, "      min_depth", e->online_moves.lichess_cloud_analysis.min_depth);
+    yint(f, "      min_knodes", e->online_moves.lichess_cloud_analysis.min_knodes);
+    fprintf(f, "    lichess_opening_explorer:\n");
+    ybool(f, "      enabled", e->online_moves.lichess_opening_explorer.enabled);
+    yint(f, "      min_time", e->online_moves.lichess_opening_explorer.min_time);
+    yint(f, "      max_time", e->online_moves.lichess_opening_explorer.max_time);
+    ystr(f, "      source", e->online_moves.lichess_opening_explorer.source);
+    ystr(f, "      player_name", e->online_moves.lichess_opening_explorer.player_name);
+    ystr(f, "      sort", e->online_moves.lichess_opening_explorer.sort);
+    yint(f, "      min_games", e->online_moves.lichess_opening_explorer.min_games);
+    fprintf(f, "    online_egtb:\n");
+    ybool(f, "      enabled", e->online_moves.online_egtb.enabled);
+    yint(f, "      min_time", e->online_moves.online_egtb.min_time);
+    yint(f, "      max_time", e->online_moves.online_egtb.max_time);
+    yint(f, "      max_pieces", e->online_moves.online_egtb.max_pieces);
+    ystr(f, "      source", e->online_moves.online_egtb.source);
+    ystr(f, "      move_quality", e->online_moves.online_egtb.move_quality);
+
+    fprintf(f, "\n  uci_options:\n");
+    for (int i = 0; i < e->n_uci; i++)
+        fprintf(f, "    %s: \"%s\"\n", e->uci_key[i], e->uci_val[i]);
+    if (e->go_commands.nodes || e->go_commands.depth ||
+        e->go_commands.movetime > 0) {
+        fprintf(f, "    go_commands:\n");
+        if (e->go_commands.nodes)  yint(f, "      nodes", e->go_commands.nodes);
+        if (e->go_commands.depth) yint(f, "      depth", e->go_commands.depth);
+        if (e->go_commands.movetime > 0)
+            fprintf(f, "      movetime: %.3f\n", e->go_commands.movetime);
+    }
+
+    fprintf(f, "\n");
+    yint(f, "abort_time", c->abort_time);
+    ybool(f, "fake_think_time", c->fake_think_time);
+    yint(f, "rate_limiting_delay", c->rate_limiting_delay);
+    yint(f, "move_overhead", c->move_overhead);
+    yint(f, "max_takebacks_accepted", c->max_takebacks_accepted);
+    ybool(f, "quit_after_all_games_finish", c->quit_after_all_games_finish);
+
+    fprintf(f, "\ncorrespondence:\n");
+    yint(f, "  move_time", c->correspondence.move_time);
+    yint(f, "  checkin_period", c->correspondence.checkin_period);
+    yint(f, "  disconnect_time", c->correspondence.disconnect_time);
+
+    fprintf(f, "\nchallenge:\n");
+    yint(f, "  concurrency", ch->concurrency);
+    yint(f, "  games_reserved_for_humans", ch->games_reserved_for_humans);
+    ystr(f, "  sort_by", ch->sort_by);
+    ystr(f, "  preference", ch->preference);
+    ybool(f, "  accept_bot", ch->accept_bot);
+    ybool(f, "  only_bot", ch->only_bot);
+    yint(f, "  max_increment", ch->max_increment);
+    yint(f, "  min_increment", ch->min_increment);
+    yint(f, "  max_base", ch->max_base);
+    yint(f, "  min_base", ch->min_base);
+    yint(f, "  max_days", (int)ch->max_days);
+    yint(f, "  min_days", (int)ch->min_days);
+    fprintf(f, "  variants:\n");
+    for (int i = 0; i < ch->n_variants; i++)
+        fprintf(f, "    - %s\n", ch->variants[i]);
+    fprintf(f, "  time_controls:\n");
+    for (int i = 0; i < ch->n_time_controls; i++)
+        fprintf(f, "    - %s\n", ch->time_controls[i]);
+    fprintf(f, "  modes:\n");
+    for (int i = 0; i < ch->n_modes; i++)
+        fprintf(f, "    - %s\n", ch->modes[i]);
+
+    fprintf(f, "\ngreeting:\n");
+    ystr(f, "  hello", c->greeting.hello);
+    ystr(f, "  goodbye", c->greeting.goodbye);
+    ystr(f, "  hello_spectators", c->greeting.hello_spectators);
+    ystr(f, "  goodbye_spectators", c->greeting.goodbye_spectators);
+
+    fprintf(f, "\nmatchmaking:\n");
+    ybool(f, "  allow_matchmaking", m->allow_matchmaking);
+    ybool(f, "  allow_during_games", m->allow_during_games);
+    ystr(f, "  challenge_variant", m->challenge_variant);
+    yint(f, "  challenge_timeout", m->challenge_timeout);
+    fprintf(f, "  challenge_initial_time:\n");
+    for (int i = 0; i < m->n_initial_time; i++)
+        fprintf(f, "    - %d\n", m->initial_time[i]);
+    fprintf(f, "  challenge_increment:\n");
+    for (int i = 0; i < m->n_increment; i++)
+        fprintf(f, "    - %d\n", m->increment[i]);
+    yint(f, "  opponent_min_rating", m->opponent_min_rating);
+    yint(f, "  opponent_max_rating", m->opponent_max_rating);
+    yint(f, "  opponent_rating_difference", m->opponent_rating_difference);
+    ystr(f, "  rating_preference", m->rating_preference);
+    ystr(f, "  challenge_mode", m->challenge_mode);
+    ystr(f, "  challenge_filter", m->challenge_filter);
+
+    fprintf(f, "\n");
+    if (c->pgn_directory[0]) ystr(f, "pgn_directory", c->pgn_directory);
+    fclose(f);
+    return true;
 }

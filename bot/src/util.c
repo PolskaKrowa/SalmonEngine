@@ -23,6 +23,11 @@ void msleep(int ms) {
 
 static pthread_mutex_t g_log_mtx = PTHREAD_MUTEX_INITIALIZER;
 
+/* ring of recent log lines, drained by the master GUI's Log tab */
+LogRing g_logring = {
+    .mtx = PTHREAD_MUTEX_INITIALIZER,
+};
+
 void log_line(const char *lvl, const char *fmt, ...) {
     char msg[2048];
     va_list ap;
@@ -34,7 +39,10 @@ void log_line(const char *lvl, const char *fmt, ...) {
     struct tm tmv;
     localtime_r(&now, &tmv);
     char stamp[32];
-    strftime(stamp, sizeof stamp, "%Y-%m-%d %H:%M:%S", &tmv);
+    strftime(stamp, sizeof stamp, "%H:%M:%S", &tmv);
+
+    char line[LOG_RING_COLS];
+    snprintf(line, sizeof line, "%.8s %.5s %.180s", stamp, lvl, msg);
 
     pthread_mutex_lock(&g_log_mtx);
     fprintf(stdout, "%s %s[%s] %s\n", stamp, lvl, g_cfg.salmon.node_id, msg);
@@ -47,6 +55,30 @@ void log_line(const char *lvl, const char *fmt, ...) {
         }
     }
     pthread_mutex_unlock(&g_log_mtx);
+
+    /* ring copy (separate mutex: GUI drains while the bot logs).
+     * count is the total lines ever written; slot(L) = L mod LOG_RING_LINES */
+    pthread_mutex_lock(&g_logring.mtx);
+    snprintf(g_logring.lines[g_logring.head], LOG_RING_COLS, "%s", line);
+    g_logring.head = (g_logring.head + 1) % LOG_RING_LINES;
+    g_logring.count++;
+    pthread_mutex_unlock(&g_logring.mtx);
+}
+
+long log_ring_drain(long cursor, char out[][LOG_RING_COLS], int max) {
+    pthread_mutex_lock(&g_logring.mtx);
+    long total = g_logring.count;
+    if (cursor < 0) cursor = 0;
+    /* consumer fell more than a ring behind: skip what was overwritten */
+    if (cursor < total - LOG_RING_LINES) cursor = total - LOG_RING_LINES;
+    long avail = total - cursor;
+    if (avail > max) avail = max;
+    for (long i = 0; i < avail; i++) {
+        long idx = (cursor + i) % LOG_RING_LINES;
+        snprintf(out[i], LOG_RING_COLS, "%s", g_logring.lines[idx]);
+    }
+    pthread_mutex_unlock(&g_logring.mtx);
+    return cursor + avail;
 }
 
 char *read_file_all(const char *path) {

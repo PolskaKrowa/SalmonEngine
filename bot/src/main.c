@@ -1,19 +1,45 @@
-/* main.c — SalmonBot entry: lichess-bot-compatible config, ZeroMQ mesh,
- * lichess event stream, upstream challenge filtering/queueing, game
- * partitioning across machines, correspondence checkin and matchmaking.
+#define _GNU_SOURCE               /* gethostname, _DEFAULT_SOURCE (c11) */
+/* main.c — SalmonBot entry: master (FLTK GUI + network coordinator) or
+ * headless worker.
  *
- * Threads:
- *   main          — mesh polling, heartbeats, leader election, challenge
- *                   queue acceptance, dispatch, checkin/matchmaking timers
- *   event thread  — lichess /api/bot/account/stream (run by the LEADER);
- *                   challenges filtered inline, gameStart/gameFinish queued
- *   game threads  — one per assigned game (game.c)
+ *   salmonbot --master [ --headless ] [ --listen tcp://0.0.0.0:5555 ]
+ *   salmonbot --worker [ --connect tcp://master:5555 --node-id NAME
+ *                        --key KEY | --key-file FILE ]
+ *   salmonbot                 (no role flag = worker, per convention)
  *
- * Challenge filtering mirrors lichess-bot's lib/model.py exactly (decline
- * reasons included); challenges are queued and accepted as capacity frees,
- * like upstream's accept_challenges().
+ * The master owns the network: it binds a ZeroMQ ROUTER, runs the GUI
+ * (SalmonNet Console), talks to lichess (event stream, challenges,
+ * matchmaking) and assigns every game to the least-loaded authenticated
+ * worker — or plays it locally when no worker has room.  Workers only
+ * dial the master; after mutual authentication they receive their whole
+ * configuration (lichess token, engine profile, limits) from it and run
+ * the games they are assigned, reporting per-game engine statistics in
+ * every heartbeat for the GUI.
+ *
+ * Threads (master): bot main loop (this file), event stream thread, one
+ * thread per local game, plus the FLTK GUI thread.  The GUI never calls
+ * bot code directly — it edits g_cfg/g_netcfg under their mutexes and
+ * raises command flags polled here.
+ *
+ * Challenge filtering mirrors lichess-bot's lib/model.py exactly
+ * (decline reasons included); challenges are queued and accepted as
+ * capacity frees, like upstream's accept_challenges().
  */
 #include "bot.h"
+#include "netcfg.h"
+#include "sha256.h"
+#include "gui.h"
+
+int  g_role     = ROLE_WORKER;   /* no flag = worker (see usage) */
+int  g_headless = 0;
+
+/* lichess status for the GUI (written by the bot thread, read by GUI) */
+char g_lichess_status[64] = "starting";
+bool g_leader_active      = false;
+
+/* GUI command flags (gui.cxx raises, this loop polls) */
+volatile int g_gui_cmd_broadcast = 0;   /* GUI: push config to workers */
+volatile int g_gui_cmd_quit      = 0;   /* GUI window closed          */
 
 /* ─────────────────────────────────────────────────────────────────── */
 /* challenge bookkeeping (leader only) */
@@ -58,13 +84,14 @@ static int count_bot_games(void) {
     return n;
 }
 
-/* ── dispatch table: game ids we know about (main thread only) ──── */
+/* ── dispatch table: which node plays which game (master only) ───── */
 
 typedef enum { DS_PENDING_REMOTE, DS_LOCAL, DS_REMOTE, DS_DONE } DState;
 typedef struct {
     char   id[16];
     DState st;
-    long   deadline;      /* for PENDING_REMOTE */
+    char   node[64];       /* worker it went to ("" = local) */
+    long   deadline;       /* for PENDING_REMOTE */
 } DEntry;
 static DEntry g_disp[64];
 static int    g_disp_n = 0;
@@ -74,10 +101,12 @@ static DEntry *disp_find(const char *id) {
         if (strcmp(g_disp[i].id, id) == 0) return &g_disp[i];
     return NULL;
 }
-static void disp_add(const char *id, DState st) {
+static void disp_add(const char *id, DState st, const char *node) {
     if (g_disp_n >= 64) return;
     snprintf(g_disp[g_disp_n].id, sizeof g_disp[g_disp_n].id, "%s", id);
     g_disp[g_disp_n].st = st;
+    snprintf(g_disp[g_disp_n].node, sizeof g_disp[g_disp_n].node, "%s",
+             node ? node : "");
     g_disp[g_disp_n].deadline = 0;
     g_disp_n++;
 }
@@ -91,7 +120,7 @@ static void disp_remove(const char *id) {
         }
 }
 
-/* ── event queue (event thread -> main) ───────────────────────── */
+/* ── event queue (event thread -> master main loop) ─────────────── */
 
 typedef enum { EV_GAME_START, EV_GAME_FINISH, EV_CHALLENGE_DECLINED } EKind;
 typedef struct {
@@ -252,14 +281,13 @@ static void queue_push(const ChallengeInfo *c) {
         bool bots_first = !strcmp(cfg->preference, "bot");
         /* stable partition to the front */
         PendingChallenge tmp[32];
-        int n = 0, na = 0;
+        int n = 0;
         for (int i = 0; i < g_chq_n; i++) {
             if (g_chq[i].is_bot == bots_first) tmp[n++] = g_chq[i];
         }
         for (int i = 0; i < g_chq_n; i++) {
             if (g_chq[i].is_bot != bots_first) tmp[n++] = g_chq[i];
         }
-        (void)na;
         memcpy(g_chq, tmp, sizeof(PendingChallenge) * (size_t)g_chq_n);
     }
 }
@@ -274,7 +302,7 @@ static void challenge_queue_remove(const char *id) {
         }
 }
 
-/* total games this account is running right now (local + peer) */
+/* total games this account is running right now (local + workers) */
 static int total_active_games(void) {
     return g_active_n;
 }
@@ -307,7 +335,7 @@ static void accept_challenges(void) {
 }
 
 /* ─────────────────────────────────────────────────────────────────── */
-/* event stream thread (leader only) */
+/* event stream thread (master only) */
 
 static atomic_bool g_ev_running = false;
 static atomic_bool g_ev_stop    = false;
@@ -384,11 +412,13 @@ static void *event_thread(void *arg) {
          * it 404s and made the bot loop "open -> dropped" forever.) */
         HttpStream *hs = lichess_stream_open("/api/stream/event");
         if (!hs) {
+            snprintf(g_lichess_status, sizeof g_lichess_status, "connecting");
             msleep(3000);
             continue;
         }
         backoff = 0;
         opened_ms = now_ms();
+        snprintf(g_lichess_status, sizeof g_lichess_status, "stream open");
         LOGI("event stream open");
         char line[65536];
         while (!atomic_load(&g_ev_stop) && !g_stop) {
@@ -450,6 +480,7 @@ static void *event_thread(void *arg) {
         if (status == 401 || status == 403) {
             LOGE("event stream rejected (%s) — token invalid/expired or missing "
                  "'bot:play' scope; retrying in 60s", stbuf);
+            snprintf(g_lichess_status, sizeof g_lichess_status, "auth failed");
             wait_s = 60;
         } else if (status == 429) {
             LOGW("event stream rate-limited (%s) — lichess throttles this endpoint "
@@ -464,8 +495,7 @@ static void *event_thread(void *arg) {
                 if (++quick_drops >= 3)
                     LOGW("event stream keeps dying within seconds — lichess allows "
                          "one event stream per account: check that no other "
-                         "salmonbot instance (or both mesh nodes thinking they are "
-                         "leader) opens the same account's stream");
+                         "salmonbot master opens the same account's stream");
             } else {
                 quick_drops = 0;
             }
@@ -480,7 +510,7 @@ static void event_thread_start(void) {
     if (atomic_load(&g_ev_running)) return;
     atomic_store(&g_ev_running, true);
     pthread_create(&g_ev_th, NULL, event_thread, NULL);
-    LOGI("event stream thread started (leader)");
+    LOGI("event stream thread started (master)");
 }
 static void event_thread_stop(void) {
     if (!atomic_load(&g_ev_running)) return;
@@ -491,66 +521,64 @@ static void event_thread_stop(void) {
 }
 
 /* ─────────────────────────────────────────────────────────────────── */
-/* game dispatch (main thread) */
-
-static void on_mesh_assign(const char *game_id) {
-    /* peer (leader) assigned this game to us */
-    DEntry *e = disp_find(game_id);
-    if (game_is_active(game_id) || (e && e->st == DS_LOCAL)) {
-        mesh_send_ack(game_id, true);     /* we already have it */
-        return;
-    }
-    if (game_active_count() >= g_cfg.salmon.max_games_per_node) {
-        LOGI("assign %s refused (full)", game_id);
-        mesh_send_ack(game_id, false);
-        return;
-    }
-    if (game_spawn(game_id)) {
-        if (!e) disp_add(game_id, DS_LOCAL);
-        else e->st = DS_LOCAL;
-        mesh_send_ack(game_id, true);
-        LOGI("game %s: taken from peer assign", game_id);
-    } else {
-        mesh_send_ack(game_id, false);
-    }
-}
-
-static void on_game_done(const char *game_id) {
-    DEntry *e = disp_find(game_id);
-    if (e && e->st != DS_PENDING_REMOTE) disp_remove(game_id);
-    else if (e) e->st = DS_DONE;   /* pending will be cleaned by timeout */
-    LOGI("game %s finished locally", game_id);
-}
+/* game dispatch (master main loop) */
 
 static void dispatch_game_start(const char *id, const char *user, bool is_bot) {
     if (active_find(id) < 0 && user) active_add(id, user, is_bot);
     DEntry *e = disp_find(id);
     if (e) return;   /* duplicate event */
 
-    int my_load = game_active_count();
+    /* least-loaded authenticated worker first — but only while it is
+     * less loaded than the master itself (or when the master does not
+     * play at all) */
+    char pick[64];
+    bool have_worker = false;
+    {
+        pthread_mutex_lock(&g_netcfg.mtx);
+        bool master_plays = g_netcfg.master_plays;
+        pthread_mutex_unlock(&g_netcfg.mtx);
 
-    if (g_cfg.salmon.partition && mesh_peer_available()) {
-        int peer_load = mesh_peer_load();
-        if (peer_load < my_load && peer_load < mesh_peer_max()) {
-            if (mesh_send_assign(id)) {
-                disp_add(id, DS_PENDING_REMOTE);
-                DEntry *pe = disp_find(id);
-                pe->deadline = now_ms() + 4000;
-                LOGI("game %s: assigned to peer '%s' (load %d vs %d)",
-                     id, g_mesh.peer_id, peer_load, my_load);
-                return;
-            }
+        int my_load = game_active_count();
+        if (mesh_master_pick_worker(pick, sizeof pick)) {
+            WorkerSnap ws[MESH_MAX_WORKERS];
+            int nw = mesh_master_snapshot(ws, MESH_MAX_WORKERS);
+            int wload = 999;
+            for (int i = 0; i < nw; i++)
+                if (strcmp(ws[i].id, pick) == 0) wload = ws[i].load;
+
+            if (wload < my_load || !master_plays)
+                have_worker = true;
         }
     }
 
-    if (my_load >= g_cfg.salmon.max_games_per_node) {
-        LOGW("game %s: local node full (%d games) — ignoring game", id, my_load);
-        disp_add(id, DS_DONE);
+    if (have_worker && mesh_master_assign(id, pick)) {
+        disp_add(id, DS_PENDING_REMOTE, pick);
+        DEntry *pe = disp_find(id);
+        pe->deadline = now_ms() + 4000;
+        LOGI("game %s: assigned to worker '%s'", id, pick);
+        return;
+    }
+
+    int my_load = game_active_count();
+    pthread_mutex_lock(&g_netcfg.mtx);
+    int max_local = g_netcfg.max_games_per_worker;
+    bool master_plays = g_netcfg.master_plays;
+    pthread_mutex_unlock(&g_netcfg.mtx);
+
+    if (!master_plays) {
+        LOGW("game %s: no worker has room and the master does not play — "
+             "ignoring game", id);
+        disp_add(id, DS_DONE, "");
+        return;
+    }
+    if (my_load >= max_local) {
+        LOGW("game %s: master full (%d games) — ignoring game", id, my_load);
+        disp_add(id, DS_DONE, "");
         return;
     }
     if (game_spawn(id)) {
-        disp_add(id, DS_LOCAL);
-        LOGI("game %s: playing locally", id);
+        disp_add(id, DS_LOCAL, "");
+        LOGI("game %s: playing locally (master)", id);
     }
 }
 
@@ -699,8 +727,8 @@ static bool fetch_my_profile(bool *is_bot, bool *auth_rejected) {
     }
     if (code == 401 || code == 403) {
         *auth_rejected = true;
-        LOGE("lichess rejected the token (HTTP %d) — check the token in "
-             "config.yml and its scopes (needs bot:play)", code);
+        LOGE("lichess rejected the token (HTTP %d) — check the token and its "
+             "scopes (needs bot:play)", code);
         return false;
     }
     LOGW("could not fetch profile (HTTP %d)", code);
@@ -708,199 +736,34 @@ static bool fetch_my_profile(bool *is_bot, bool *auth_rejected) {
 }
 
 /* ─────────────────────────────────────────────────────────────────── */
-/* main */
+/* the master loop (bot thread under the GUI) */
 
-static void on_signal(int sig) {
-    (void)sig;
-    if (g_cfg.quit_after_all_games_finish && game_active_count() > 0) {
-        /* first Ctrl-C: stop accepting, let games finish (second = force) */
-        if (!g_stop) {
-            LOGI("quitting after running games finish — press Ctrl-C again to force");
-            g_stop = 2;    /* draining marker */
-            return;
-        }
-    }
-    g_stop = 1;
+static void on_game_done(const char *game_id) {
+    DEntry *e = disp_find(game_id);
+    if (e && e->st != DS_PENDING_REMOTE) disp_remove(game_id);
+    else if (e) e->st = DS_DONE;   /* pending will be cleaned by timeout */
+    LOGI("game %s finished locally", game_id);
 }
 
-int main(int argc, char **argv) {
-    const char *cfg_path = "config.yml";
-    bool do_upgrade = false;
-    for (int i = 1; i < argc; i++) {
-        if ((!strcmp(argv[i], "--config") || !strcmp(argv[i], "-c")) && i + 1 < argc)
-            cfg_path = argv[++i];
-        else if (!strcmp(argv[i], "--upgrade") || !strcmp(argv[i], "-u"))
-            do_upgrade = true;
-        else if (!strcmp(argv[i], "--help")) {
-            printf("usage: salmonbot [--config config.yml] [--upgrade/-u]\n"
-                   "       salmonbot --mesh-probe  [-c config.yml]   test TCP reachability\n"
-                   "                                 of salmon.mesh_peer, then exit\n"
-                   "  lichess-bot-compatible config (see config.yml.default)\n");
-            return 0;
-        }
-    }
-
-    char err[256];
-    if (!cfg_load(cfg_path, err, sizeof err)) {
-        fprintf(stderr, "%s\n", err);
-        return 1;
-    }
-
-    /* --mesh-probe: TCP-connect the configured mesh_peer, print a verdict,
-     * exit — run it on BOTH machines to test both directions */
-    for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "--mesh-probe") || !strcmp(argv[i], "-p")) {
-            char desc[512], res[64];
-            int st = mesh_probe_peer(desc, sizeof desc, res, sizeof res);
-            printf("mesh-peer probe\n");
-            printf("  mesh_peer: %s\n", g_cfg.salmon.mesh_peer[0] ? g_cfg.salmon.mesh_peer
-                   : "(not set — solo node)");
-            printf("  resolved:  %s\n", res[0] ? res : "(n/a)");
-            printf("  result:    %s\n", desc);
-            if (st == 0)
-                printf("  PASS — the peer's ROUTER port is reachable from here;\n"
-                       "  if heartbeats still don't flow, run this on the OTHER\n"
-                       "  machine too and check its mesh_listen port matches\n");
-            else
-                printf("  FAIL — fix this before expecting mesh heartbeats;\n"
-                       "  run this same command on the other machine and verify\n"
-                       "  the firewall opens the port in BOTH directions\n");
-            return st == 0 ? 0 : 1;
-        }
-    }
-
-    /* --check-config: parse, print the resolved settings, exit */
-    for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "--check-config") || !strcmp(argv[i], "-t")) {
-            ChallengeCfg *c = &g_cfg.challenge;
-            EngineCfg *e = &g_cfg.engine;
-            printf("config OK: %s\n", cfg_path);
-            printf("  url=%s\n", g_cfg.url);
-            printf("  engine dir=%s name=%s -> %s\n",
-                   e->dir, e->name, cfg_engine_path());
-            printf("  polyglot enabled=%d books=%d sel=%d norm=%d mw=%.1f depth=%d\n",
-                   e->polyglot.enabled, e->polyglot.n_books, e->polyglot.selection,
-                   e->polyglot.normalization, e->polyglot.min_weight, e->polyglot.max_depth);
-            printf("  chessdb_book enabled=%d quality=%s min_time=%d max_time=%d\n",
-                   e->online_moves.chessdb_book.enabled,
-                   e->online_moves.chessdb_book.move_quality,
-                   e->online_moves.chessdb_book.min_time,
-                   e->online_moves.chessdb_book.max_time);
-            printf("  cloud enabled=%d quality=%s\n",
-                   e->online_moves.lichess_cloud_analysis.enabled,
-                   e->online_moves.lichess_cloud_analysis.move_quality);
-            printf("  explorer enabled=%d source=%s sort=%s min_games=%d\n",
-                   e->online_moves.lichess_opening_explorer.enabled,
-                   e->online_moves.lichess_opening_explorer.source,
-                   e->online_moves.lichess_opening_explorer.sort,
-                   e->online_moves.lichess_opening_explorer.min_games);
-            printf("  online_egtb enabled=%d source=%s quality=%s pieces=%d\n",
-                   e->online_moves.online_egtb.enabled,
-                   e->online_moves.online_egtb.source,
-                   e->online_moves.online_egtb.move_quality,
-                   e->online_moves.online_egtb.max_pieces);
-            printf("  out_of_book=%d retries=%d max_depth=%d\n",
-                   e->online_moves.max_out_of_book_moves,
-                   e->online_moves.max_retries, e->online_moves.max_depth);
-            printf("  uci_options: %d\n", e->n_uci);
-            for (int i2 = 0; i2 < e->n_uci; i2++)
-                printf("    %s = %s\n", e->uci_key[i2], e->uci_val[i2]);
-            printf("  resign=%d score=%d moves=%d draw=%d\n",
-                   e->draw_or_resign.resign_enabled, e->draw_or_resign.resign_score,
-                   e->draw_or_resign.resign_moves, e->draw_or_resign.offer_draw_enabled);
-            printf("  abort_time=%d move_overhead=%d fake_think=%d rld=%d takebacks=%d\n",
-                   g_cfg.abort_time, g_cfg.move_overhead, g_cfg.fake_think_time,
-                   g_cfg.rate_limiting_delay, g_cfg.max_takebacks_accepted);
-            printf("  corr move_time=%d checkin=%d disconnect=%d\n",
-                   g_cfg.correspondence.move_time,
-                   g_cfg.correspondence.checkin_period,
-                   g_cfg.correspondence.disconnect_time);
-            printf("  challenge conc=%d resv_humans=%d sort=%s pref=%s\n",
-                   c->concurrency, c->games_reserved_for_humans, c->sort_by, c->preference);
-            printf("    accept_bot=%d only_bot=%d base=%d..%d inc=%d..%d days=%.0f..%.0f\n",
-                   c->accept_bot, c->only_bot, c->min_base, c->max_base,
-                   c->min_increment, c->max_increment, c->min_days, c->max_days);
-            printf("    variants(%d):", c->n_variants);
-            for (int i2 = 0; i2 < c->n_variants; i2++) printf(" %s", c->variants[i2]);
-            printf("\n    time_controls(%d):", c->n_time_controls);
-            for (int i2 = 0; i2 < c->n_time_controls; i2++) printf(" %s", c->time_controls[i2]);
-            printf("\n    modes(%d):", c->n_modes);
-            for (int i2 = 0; i2 < c->n_modes; i2++) printf(" %s", c->modes[i2]);
-            printf("\n    ratings=%d..%d diff=%d blocklist=%d allowlist=%d\n",
-                   c->min_rating, c->max_rating, c->rating_difference,
-                   c->n_block_list, c->n_allow_list);
-            printf("  matchmaking=%d timeout=%d min_r=%d max_r=%d diff=%d mode=%s\n",
-                   g_cfg.matchmaking.allow_matchmaking,
-                   g_cfg.matchmaking.challenge_timeout,
-                   g_cfg.matchmaking.opponent_min_rating,
-                   g_cfg.matchmaking.opponent_max_rating,
-                   g_cfg.matchmaking.opponent_rating_difference,
-                   g_cfg.matchmaking.challenge_mode);
-            printf("  salmon node=%s listen=%s peer=%s peer_id=%s partition=%d max/node=%d\n",
-                   g_cfg.salmon.node_id, g_cfg.salmon.mesh_listen,
-                   g_cfg.salmon.mesh_peer,
-                   g_cfg.salmon.peer_id[0] ? g_cfg.salmon.peer_id : "(none)",
-                   g_cfg.salmon.partition,
-                   g_cfg.salmon.max_games_per_node);
-            printf("  salmon endpoints: chessdb=%s\n"
-                   "                  tablebase=%s\n"
-                   "                  explorer=%s\n"
-                   "                  cloud=%s\n",
-                   g_cfg.salmon.chessdb_base, g_cfg.salmon.tablebase_base,
-                   g_cfg.salmon.explorer_base, g_cfg.salmon.cloud_base);
-            printf("  pgn_directory=%s\n", g_cfg.pgn_directory[0] ? g_cfg.pgn_directory : "(none)");
-            return 0;
-        }
-    }
-
-    signal(SIGINT,  on_signal);
-    signal(SIGTERM, on_signal);
-    signal(SIGPIPE, SIG_IGN);
-
-    /* engine board tables for the SAN/UCI/FEN helpers */
-    bitboard_init();
-    board_init();
-    srand((unsigned)time(NULL));
-
-    LOGI("=== %s %s starting (node '%s', api %s, config %s) ===",
-         BOT_NAME, BOT_VERSION, g_cfg.salmon.node_id, g_cfg.url, cfg_path);
-    if (g_cfg.salmon.mesh_peer[0])
-        LOGI("mesh: listen '%s' / peer '%s' / partition=%s",
-             g_cfg.salmon.mesh_listen[0] ? g_cfg.salmon.mesh_listen : "(none)",
-             g_cfg.salmon.mesh_peer,
-             g_cfg.salmon.partition ? "on" : "off");
-    {
-        char desc[512];
-        mesh_probe_peer(desc, sizeof desc, NULL, 0);
-        if (g_cfg.salmon.mesh_peer[0])
-            LOGI("mesh: peer probe: %s", desc);
-    }
-    if (g_cfg.salmon.mesh_peer[0] && g_cfg.salmon.peer_id[0] &&
-        strcmp(g_cfg.salmon.node_id, g_cfg.salmon.peer_id) > 0)
-        LOGI("mesh: fencing active — node '%s' outranks us, so we never "
-             "self-elect leader while mesh_peer is set (protects the shared "
-             "account's event stream from a split-brain war)",
-             g_cfg.salmon.peer_id);
-
+static void *master_loop(void *arg) {
+    (void)arg;
     bool is_bot = false, auth_rejected = false;
-    if (!fetch_my_profile(&is_bot, &auth_rejected)) {
-        if (auth_rejected)
-            return 1;   /* loud error already logged */
-        LOGW("continuing without profile (colour detection will guess)");
-    }
-    if (!is_bot) {
-        if (do_upgrade) {
-            int code = lichess_post("/api/bot/account/upgrade", NULL);
-            LOGI("bot account upgrade -> HTTP %d", code);
-            if (code == 200) is_bot = true;
-        } else {
-            fprintf(stderr,
-                "account '%s' is not a BOT account; upgrade it once with:\n"
-                "  salmonbot --upgrade -c config.yml\n"
-                "(irreversible: the account can then only play bots)\n",
-                g_my_username);
-            return 1;
+    if (g_cfg.token[0]) {
+        if (!fetch_my_profile(&is_bot, &auth_rejected)) {
+            snprintf(g_lichess_status, sizeof g_lichess_status,
+                     auth_rejected ? "token rejected" : "profile failed");
+            if (auth_rejected)
+                LOGE("master: lichess rejected the token — set one in the "
+                     "GUI (Lichess tab) and Save");
+        } else if (!is_bot) {
+            snprintf(g_lichess_status, sizeof g_lichess_status, "not a BOT");
+            LOGE("master: account '%s' is not a BOT account; upgrade it once "
+                 "with: salmonbot --upgrade --master", g_my_username);
         }
+    } else {
+        snprintf(g_lichess_status, sizeof g_lichess_status, "no token");
+        LOGW("master: no lichess token configured — the GUI is up; set the "
+             "token in the Lichess tab and Save to start playing");
     }
 
     cfg_books_init();     /* open polyglot books if configured */
@@ -920,105 +783,48 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (!mesh_init()) {
-        LOGE("mesh init failed — running solo");
-    }
+    /* leadership = a token + a BOT account */
+    bool leader = g_cfg.token[0] && is_bot;
+    if (!leader)
+        LOGW("master: not opening the event stream (see status above); "
+             "workers can still connect and be managed from the GUI");
+
     game_set_done_cb(on_game_done);
-    mesh_set_assign_cb(on_mesh_assign);
-    mesh_send_hb();           /* first heartbeat immediately: one RTT to elect */
 
-    /* rejoin games that are already running on the account (startup HA) */
-    scan_ongoing_games();
+    /* rejoin games already running on the account (startup HA) */
+    if (leader) scan_ongoing_games();
 
-    long last_hb = now_ms();
-    long boot = now_ms();
     long last_checkin = now_ms();
-    bool was_leader = false;
-    bool peer_was_avail = false;
-    bool warned_no_peer = false;
-    long last_mesh_log = now_ms();
-    long last_probe = 0, last_probe_log = 0;
-    int  probe_status = 42;      /* last probe status, for throttling */
+    if (leader)
+        snprintf(g_lichess_status, sizeof g_lichess_status, "stream connecting");
 
     /* main loop */
     for (;;) {
-        if (g_stop == 1) break;
+        if (g_stop == 1 || g_stop == 3 || g_gui_cmd_quit) break;
         if (g_stop == 2) {   /* draining: no new games */
             if (game_active_count() == 0) break;
         }
 
-        mesh_poll(200);
+        mesh_master_poll(200);
 
-        /* heartbeats */
-        if (now_ms() - last_hb > g_cfg.salmon.hb_interval_ms) {
-            mesh_send_hb();
-            last_hb = now_ms();
+        /* GUI commands */
+        if (g_gui_cmd_broadcast) {
+            g_gui_cmd_broadcast = 0;
+            mesh_master_broadcast_cfg();
         }
 
-        /* mesh peer state transitions + periodic status (observability) */
-        if (g_cfg.salmon.mesh_peer[0]) {
-            bool avail = mesh_peer_available();
-            if (avail && !peer_was_avail)
-                LOGI("mesh: peer '%s' is reachable (heartbeats flowing)",
-                     g_mesh.peer_id[0] ? g_mesh.peer_id : "?");
-            if (!avail && peer_was_avail)
-                LOGW("mesh: peer '%s' unseen for %dms — treating as dead; "
-                     "survivor takes over the games",
-                     g_mesh.peer_id, g_cfg.salmon.peer_timeout_ms);
-            peer_was_avail = avail;
-
-            /* while the peer is unseen, keep probing its ROUTER port so the
-             * log says WHY (refused / timeout / dns) instead of silence */
-            if (!avail && now_ms() - last_probe > 15000) {
-                last_probe = now_ms();
-                char desc[512];
-                int st = mesh_probe_peer(desc, sizeof desc, NULL, 0);
-                if (st != probe_status || now_ms() - last_probe_log > 60000) {
-                    LOGW("mesh: no heartbeats from peer — %s", desc);
-                    probe_status = st;
-                    last_probe_log = now_ms();
-                }
-                if (st == 0 && g_mesh.msg_recv == 0 && g_mesh.hb_sent > 1) {
-                    /* TCP fine but no ZeroMQ hb: peer's salmonbot likely isn't
-                     * running, or its heartbeats can't reach OUR router */
-                    LOGW("mesh: peer port answers TCP but no ZeroMQ heartbeat "
-                         "yet (sent %ld) — the peer may run salmonbot with a "
-                         "different mesh_listen, or its outbound to us is "
-                         "blocked; verify BOTH machines's configs",
-                         g_mesh.hb_sent);
-                }
+        /* leadership = master with token + bot account */
+        if (leader && g_stop != 2) {
+            if (!g_leader_active) {
+                g_leader_active = true;
+                event_thread_start();
             }
-
-            if (!avail && !warned_no_peer && !g_mesh.peer_id[0] &&
-                now_ms() - boot > 20000) {
-                LOGW("mesh: no heartbeat from any peer after 20s.  With the mesh "
-                     "broken BOTH nodes self-elect leader and then fight over the "
-                     "same account's event stream (open/dropped loop).  Set "
-                     "salmon.peer_id on both machines for deterministic "
-                     "fencing (lowest node_id always leads), and fix the "
-                     "mesh_peer/mesh_listen addresses or firewall");
-                warned_no_peer = true;
-            }
-            if (now_ms() - last_mesh_log > 60000) {
-                last_mesh_log = now_ms();
-                if (avail)
-                    LOGI("mesh: peer '%s' alive (load %d/%d, hbs sent %ld, "
-                         "msgs recv %ld) — %s",
-                         g_mesh.peer_id, mesh_peer_load(), mesh_peer_max(),
-                         g_mesh.hb_sent, g_mesh.msg_recv,
-                         mesh_i_am_leader() ? "I am leader" : "peer is leader");
-                else if (g_cfg.salmon.peer_id[0] &&
-                         strcmp(g_cfg.salmon.node_id, g_cfg.salmon.peer_id) > 0)
-                    LOGI("mesh: fenced (node '%s' outranks us, mesh down) — "
-                         "staying follower; hbs sent %ld",
-                         g_cfg.salmon.peer_id, g_mesh.hb_sent);
-                else
-                    LOGI("mesh: peer unseen; I lead the account solo "
-                         "(no partitioning) — hbs sent %ld", g_mesh.hb_sent);
-            }
+        } else if (!leader && g_leader_active) {
+            g_leader_active = false;
+            event_thread_stop();
         }
 
-        /* mesh inbox (acks / nacks) */
+        /* mesh inbox (acks / nacks from workers) */
         MeshInbox in[16];
         int nin = mesh_drain_inbox(in, 16);
         for (int i = 0; i < nin; i++) {
@@ -1027,12 +833,18 @@ int main(int argc, char **argv) {
             if (in[i].t) {   /* ack */
                 e->st = DS_REMOTE;
                 e->deadline = 0;
-            } else {         /* nack */
-                if (game_active_count() < g_cfg.salmon.max_games_per_node &&
-                    game_spawn(in[i].game))
+                LOGI("game %s: worker '%s' took it", in[i].game, in[i].node);
+            } else {         /* nack: play locally if we have room */
+                pthread_mutex_lock(&g_netcfg.mtx);
+                bool mp = g_netcfg.master_plays;
+                int mx = g_netcfg.max_games_per_worker;
+                pthread_mutex_unlock(&g_netcfg.mtx);
+                if (mp && game_active_count() < mx && game_spawn(in[i].game)) {
                     e->st = DS_LOCAL;
-                else
+                    e->node[0] = 0;
+                } else {
                     e->st = DS_DONE;
+                }
             }
         }
 
@@ -1040,32 +852,31 @@ int main(int argc, char **argv) {
         for (int i = 0; i < g_disp_n; i++) {
             if (g_disp[i].st == DS_PENDING_REMOTE &&
                 g_disp[i].deadline && now_ms() > g_disp[i].deadline) {
-                if (game_active_count() < g_cfg.salmon.max_games_per_node) {
-                    if (game_spawn(g_disp[i].id)) {
+                /* worker silent: reassign or play locally */
+                char pick[64];
+                if (mesh_master_pick_worker(pick, sizeof pick) &&
+                    strcmp(pick, g_disp[i].node) != 0 &&
+                    mesh_master_assign(g_disp[i].id, pick)) {
+                    LOGW("game %s: assign to '%s' timed out — reassigned to '%s'",
+                         g_disp[i].id, g_disp[i].node, pick);
+                    snprintf(g_disp[i].node, sizeof g_disp[i].node, "%.63s", pick);
+                    g_disp[i].deadline = now_ms() + 4000;
+                } else {
+                    pthread_mutex_lock(&g_netcfg.mtx);
+                    bool mp = g_netcfg.master_plays;
+                    int mx = g_netcfg.max_games_per_worker;
+                    pthread_mutex_unlock(&g_netcfg.mtx);
+                    if (mp && game_active_count() < mx &&
+                        game_spawn(g_disp[i].id)) {
                         g_disp[i].st = DS_LOCAL;
-                        LOGW("game %s: assign timed out — playing locally", g_disp[i].id);
+                        g_disp[i].node[0] = 0;
+                        LOGW("game %s: assign timed out — playing locally",
+                             g_disp[i].id);
                     } else {
                         g_disp[i].st = DS_DONE;
                     }
-                } else {
-                    g_disp[i].st = DS_DONE;
                 }
             }
-        }
-
-        /* leadership (with a boot grace so the peer can introduce itself) */
-        bool lead = mesh_i_am_leader();
-        bool grace_ok = !g_cfg.salmon.mesh_peer[0] ||
-                        mesh_peer_available() ||
-                        (now_ms() - boot > 20000);
-        if (lead && grace_ok && g_stop != 2) {
-            if (!was_leader) LOGI("leadership: I am the leader now");
-            was_leader = true;
-            event_thread_start();
-        } else if (!lead || g_stop == 2) {
-            if (was_leader) LOGI("leadership: stepping down");
-            was_leader = false;
-            event_thread_stop();
         }
 
         /* event queue */
@@ -1089,30 +900,433 @@ int main(int argc, char **argv) {
         }
 
         /* accept queued challenges while capacity allows */
-        if (was_leader && g_stop != 2)
+        if (g_leader_active && g_stop != 2)
             accept_challenges();
 
         /* correspondence checkin (leader) */
-        if (was_leader && g_stop != 2 &&
+        if (g_leader_active && g_stop != 2 &&
             now_ms() - last_checkin > (long)g_cfg.correspondence.checkin_period * 1000) {
             scan_ongoing_games();
             last_checkin = now_ms();
         }
 
         /* matchmaking when idle (leader) */
-        if (was_leader && g_stop != 2)
+        if (g_leader_active && g_stop != 2)
             matchmaking_tick();
 
         game_reap();
     }
 
     /* shutdown */
-    LOGI("shutting down...");
+    LOGI("master: shutting down...");
     event_thread_stop();
-    mesh_send_bye();
+    mesh_master_shutdown();
     game_join_all();
-    mesh_shutdown();
     pg_book_close_all();
     LOGI("bye");
+    return NULL;
+}
+
+/* ─────────────────────────────────────────────────────────────────── */
+/* worker loop */
+
+static void on_mesh_assign(const char *game_id) {
+    /* master assigned this game to us */
+    pthread_mutex_lock(&g_netcfg.mtx);
+    int mx = g_netcfg.max_games_per_worker;
+    pthread_mutex_unlock(&g_netcfg.mtx);
+    if (mx < 1) mx = g_cfg.salmon.max_games_per_node;
+
+    if (game_is_active(game_id)) {
+        mesh_worker_send_ack(game_id, true);     /* we already have it */
+        return;
+    }
+    if (!mesh_worker_authed()) {
+        mesh_worker_send_ack(game_id, false);
+        return;
+    }
+    if (game_active_count() >= mx) {
+        LOGI("assign %s refused (full: %d/%d)", game_id, game_active_count(), mx);
+        mesh_worker_send_ack(game_id, false);
+        return;
+    }
+    if (game_spawn(game_id)) {
+        mesh_worker_send_ack(game_id, true);
+        LOGI("game %s: taken from master assign", game_id);
+    } else {
+        mesh_worker_send_ack(game_id, false);
+    }
+}
+
+static void *worker_loop(void *arg) {
+    (void)arg;
+
+    mesh_set_assign_cb(on_mesh_assign);
+    snprintf(g_lichess_status, sizeof g_lichess_status, "worker");
+
+    bool profile_fetched = g_my_username[0] != '\0';
+    long last_profile_ms = 0;
+
+    for (;;) {
+        if (g_stop == 1 || g_stop == 3) break;
+
+        mesh_worker_poll(200);
+        mesh_worker_tick();               /* hello retry / heartbeat */
+
+        /* colour detection needs our lichess username; fetch it once the
+         * master has pushed a token (retries quietly until it works) */
+        if (mesh_worker_authed() && !profile_fetched &&
+            now_ms() - last_profile_ms > 30000) {
+            last_profile_ms = now_ms();
+            bool is_bot = false, rejected = false;
+            if (fetch_my_profile(&is_bot, &rejected))
+                profile_fetched = true;
+        }
+
+        game_reap();
+    }
+
+    LOGI("worker: shutting down...");
+    mesh_worker_send_bye();
+    mesh_worker_shutdown();
+    game_join_all();
+    pg_book_close_all();
+    LOGI("bye");
+    return NULL;
+}
+
+/* ─────────────────────────────────────────────────────────────────── */
+/* main */
+
+static void on_signal(int sig) {
+    (void)sig;
+    if (g_cfg.quit_after_all_games_finish && game_active_count() > 0) {
+        /* first Ctrl-C: stop accepting, let games finish (second = force) */
+        if (!g_stop) {
+            LOGI("quitting after running games finish — press Ctrl-C again to force");
+            g_stop = 2;    /* draining marker */
+            return;
+        }
+    }
+    g_stop = 1;
+}
+
+static void usage(FILE *out) {
+    fprintf(out,
+"usage: salmonbot --master [--headless] [--listen tcp://0.0.0.0:5555]\n"
+"                     [--config config.yml] [--upgrade/-u]\n"
+"       run the network master: FLTK console (all current games, engine\n"
+"       statistics, network/engine/lichess configuration), lichess event\n"
+"       stream, game assignment to workers.  --headless for servers.\n"
+"\n"
+"       salmonbot --worker [--connect tcp://master:5555] [--node-id NAME]\n"
+"                     (--key KEY | --key-file FILE | $SALMONBOT_KEY)\n"
+"                     [--engine-path PATH] [--config config.yml]\n"
+"       run a worker: connects to the master, authenticates with the\n"
+"       network key, receives everything else (token, engine profile,\n"
+"       limits) from it, plays the games it is assigned.  A worker with\n"
+"       no flag at all is also a worker (--worker is the default).\n"
+"\n"
+"options:\n"
+"  --master            run as the network master (GUI unless --headless)\n"
+"  --worker            run as a worker (default when no role is given)\n"
+"  --headless          master without the GUI (console log only)\n"
+"  --listen ADDR       master ROUTER bind (default tcp://0.0.0.0:5555,\n"
+"                      from salmonnet.yml)\n"
+"  --connect ADDR      master endpoint for a worker (default\n"
+"                      tcp://127.0.0.1:5555, or $SALMONBOT_CONNECT)\n"
+"  --node-id NAME      this node's id (default: $SALMONBOT_NODE_ID or the\n"
+"                      hostname; workers must be unique)\n"
+"  --key KEY           SalmonNet network key (also $SALMONBOT_KEY)\n"
+"  --key-file FILE     file containing the network key\n"
+"  --engine-path PATH  local engine binary override (workers with a\n"
+"                      different engine location than the master)\n"
+"  --config FILE, -c   lichess-bot-compatible config.yml\n"
+"  --upgrade, -u       upgrade the lichess account to a BOT (once)\n"
+"  --check-config, -t  dump the parsed settings and exit\n"
+"  --mesh-probe, -p    worker: TCP-probe the master endpoint, exit\n"
+"  --help              this text\n");
+}
+
+/* derive a default node id from the hostname */
+static void default_node_id(char *out, size_t cap, const char *dflt_role) {
+    char host[128] = "";
+    if (gethostname(host, sizeof host - 1) != 0 || !host[0])
+        snprintf(host, sizeof host, "%s", "node");
+    /* keep it filesystem/routing friendly: [a-z0-9-] */
+    for (char *p = host; *p; p++)
+        if (!isalnum((unsigned char)*p) && *p != '-') *p = '-';
+    snprintf(out, cap, "%s-%s", host, dflt_role);
+}
+
+int main(int argc, char **argv) {
+    const char *cfg_path    = "config.yml";
+    const char *connect_ep  = NULL;
+    const char *node_id_arg = NULL;
+    const char *key_arg     = NULL;
+    const char *key_file    = NULL;
+    const char *listen_arg  = NULL;
+    const char *engine_path = NULL;
+    bool do_upgrade = false;
+    bool do_probe   = false;
+    bool do_check   = false;
+
+    for (int i = 1; i < argc; i++) {
+        if ((!strcmp(argv[i], "--config") || !strcmp(argv[i], "-c")) && i + 1 < argc)
+            cfg_path = argv[++i];
+        else if (!strcmp(argv[i], "--master") || !strcmp(argv[i], "-m"))
+            g_role = ROLE_MASTER;
+        else if (!strcmp(argv[i], "--worker") || !strcmp(argv[i], "-w"))
+            g_role = ROLE_WORKER;
+        else if (!strcmp(argv[i], "--headless"))
+            g_headless = 1;
+        else if ((!strcmp(argv[i], "--connect")) && i + 1 < argc)
+            connect_ep = argv[++i];
+        else if (!strcmp(argv[i], "--node-id") && i + 1 < argc)
+            node_id_arg = argv[++i];
+        else if (!strcmp(argv[i], "--key") && i + 1 < argc)
+            key_arg = argv[++i];
+        else if ((!strcmp(argv[i], "--key-file")) && i + 1 < argc)
+            key_file = argv[++i];
+        else if ((!strcmp(argv[i], "--listen")) && i + 1 < argc)
+            listen_arg = argv[++i];
+        else if ((!strcmp(argv[i], "--engine-path")) && i + 1 < argc)
+            engine_path = argv[++i];
+        else if (!strcmp(argv[i], "--upgrade") || !strcmp(argv[i], "-u"))
+            do_upgrade = true;
+        else if (!strcmp(argv[i], "--mesh-probe") || !strcmp(argv[i], "-p"))
+            do_probe = true;
+        else if (!strcmp(argv[i], "--check-config") || !strcmp(argv[i], "-t"))
+            do_check = true;
+        else if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
+            usage(stdout);
+            return 0;
+        } else {
+            fprintf(stderr, "unknown option '%s' (see --help)\n", argv[i]);
+            return 2;
+        }
+    }
+
+    /* ── shared setup ─────────────────────────────────────────────── */
+    char err[256];
+    if (!cfg_load(cfg_path, err, sizeof err)) {
+        if (g_role == ROLE_MASTER) {
+            /* a master must still open its GUI so the user can configure
+             * everything from there; workers need nothing local at all */
+            LOGW("config: %s — continuing with defaults (set it in the GUI)",
+                 err);
+        } else {
+            /* workers get pushed everything; a local file is optional */
+            LOGW("config: %s — expecting the master to push our settings", err);
+        }
+    }
+
+    netcfg_defaults();
+    {
+        /* salmonnet.yml lives next to config.yml (master-owned) */
+        char netpath[1100];
+        const char *slash = strrchr(cfg_path, '/');
+        if (slash) {
+            int plen = (int)(slash - cfg_path);
+            if (plen > (int)sizeof netpath - 20) plen = (int)sizeof netpath - 20;
+            snprintf(netpath, sizeof netpath, "%.*s/salmonnet.yml", plen, cfg_path);
+        }
+        else snprintf(netpath, sizeof netpath, "salmonnet.yml");
+        if (!netcfg_load(netpath))
+            LOGW("salmonnet: '%s' unreadable — using defaults (GUI rewrites it)", netpath);
+        snprintf(g_netcfg.cfg_path, sizeof g_netcfg.cfg_path, "%.511s", netpath);
+    }
+
+    /* node id */
+    {
+        const char *env_node = getenv("SALMONBOT_NODE_ID");
+        const char *id = node_id_arg ? node_id_arg
+                        : env_node   ? env_node   : NULL;
+        if (!id) {
+            char auto_id[80];
+            default_node_id(auto_id, sizeof auto_id,
+                            g_role == ROLE_MASTER ? "master" : "worker");
+            snprintf(g_cfg.salmon.node_id, sizeof g_cfg.salmon.node_id,
+                     "%.63s", auto_id);
+        } else {
+            snprintf(g_cfg.salmon.node_id, sizeof g_cfg.salmon.node_id, "%.63s", id);
+        }
+    }
+
+    if (engine_path)
+        snprintf(g_cfg.salmon.engine_path, sizeof g_cfg.salmon.engine_path,
+                 "%s", engine_path);
+
+    /* ── master ────────────────────────────────────────────────────── */
+    if (g_role == ROLE_MASTER) {
+        /* listen endpoint: --listen > salmonnet.yml > default */
+        if (listen_arg)
+            snprintf(g_netcfg.listen, sizeof g_netcfg.listen, "%s", listen_arg);
+
+        /* generate + persist a network key on first run so an operator
+         * can read it from salmonnet.yml even before opening the GUI */
+        pthread_mutex_lock(&g_netcfg.mtx);
+        bool had_key = g_netcfg.key[0] != '\0';
+        pthread_mutex_unlock(&g_netcfg.mtx);
+        if (!had_key) {
+            netcfg_generate_key(g_netcfg.key, sizeof g_netcfg.key);
+            LOGI("salmonnet: generated a new network key (see the GUI's "
+                 "Workers tab or salmonnet.yml)");
+        }
+        netcfg_save(NULL);
+
+        bitboard_init();
+        board_init();
+        srand((unsigned)time(NULL));
+
+        /* --upgrade: upgrade the lichess account to a BOT, then exit */
+        if (do_upgrade) {
+            if (!g_cfg.token[0]) {
+                fprintf(stderr, "--upgrade needs a token in %s\n", cfg_path);
+                return 1;
+            }
+            bool is_bot = false, rejected = false;
+            fetch_my_profile(&is_bot, &rejected);
+            if (!is_bot) {
+                int code = lichess_post("/api/bot/account/upgrade", NULL);
+                LOGI("bot account upgrade -> HTTP %d", code);
+            } else {
+                LOGI("account is already a BOT");
+            }
+            return 0;
+        }
+
+        /* --check-config: print resolved settings, exit */
+        if (do_check) {
+            printf("config OK: %s (master '%s')\n",
+                   cfg_path, g_cfg.salmon.node_id);
+            printf("  url=%s\n", g_cfg.url);
+            printf("  engine dir=%s name=%s -> %s\n",
+                   g_cfg.engine.dir, g_cfg.engine.name, cfg_engine_path());
+            printf("  token=%s\n", g_cfg.token[0] ? "(set)" : "(none)");
+            printf("  listen=%s hb=%dms timeout=%dms max/node=%d master_plays=%d\n",
+                   g_netcfg.listen, g_netcfg.hb_interval_ms,
+                   g_netcfg.worker_timeout_ms, g_netcfg.max_games_per_worker,
+                   g_netcfg.master_plays);
+            printf("  allowlist: %d worker(s)\n", g_netcfg.n_workers);
+            for (int i = 0; i < g_netcfg.n_workers; i++)
+                printf("    %s (%s)\n", g_netcfg.workers[i].id,
+                       g_netcfg.workers[i].note[0] ? g_netcfg.workers[i].note
+                                                   : "no note");
+            printf("  network_key=%s\n", g_netcfg.key[0] ? "(set)" : "(none)");
+            printf("  challenge concurrency=%d\n", g_cfg.challenge.concurrency);
+            return 0;
+        }
+
+        signal(SIGINT,  on_signal);
+        signal(SIGTERM, on_signal);
+        signal(SIGPIPE, SIG_IGN);
+
+        LOGI("=== %s %s master '%s' starting (listen %s, api %s, config %s) ===",
+             BOT_NAME, BOT_VERSION, g_cfg.salmon.node_id, g_netcfg.listen,
+             g_cfg.url, cfg_path);
+
+        if (!mesh_master_init(g_netcfg.listen)) {
+            LOGE("mesh init failed — cannot serve workers; aborting");
+            return 1;
+        }
+
+#ifdef SALMONBOT_HAVE_GUI
+        if (!g_headless && gui_init_ok()) {
+            pthread_t bot;
+            pthread_create(&bot, NULL, master_loop, NULL);
+            int rc = gui_run();          /* blocks until the window closes */
+            g_gui_cmd_quit = 1;
+            pthread_join(bot, NULL);
+            return rc;
+        }
+        if (!g_headless)
+            LOGW("GUI unavailable (no display or FLTK not built in) — "
+                 "running headless; set --headless to silence this");
+        else
+            LOGI("master: headless mode (console log only)");
+#else
+        LOGI("master: built without FLTK — running headless");
+#endif
+        master_loop(NULL);
+        return 0;
+    }
+
+    /* ── worker (default) ──────────────────────────────────────────── */
+    bitboard_init();
+    board_init();
+    srand((unsigned)time(NULL));
+
+    /* network key: --key / --key-file / $SALMONBOT_KEY / salmonnet.key */
+    char key[129] = "";
+    if (key_arg) {
+        snprintf(key, sizeof key, "%s", key_arg);
+    } else if (getenv("SALMONBOT_KEY")) {
+        snprintf(key, sizeof key, "%s", getenv("SALMONBOT_KEY"));
+    } else {
+        FILE *f = fopen("salmonnet.key", "r");
+        if (f) {
+            if (fgets(key, (int)sizeof key, f)) str_trim(key);
+            fclose(f);
+        }
+    }
+    if (key_file) {
+        FILE *f = fopen(key_file, "r");
+        if (!f) {
+            fprintf(stderr, "cannot open key file '%s'\n", key_file);
+            return 1;
+        }
+        if (!fgets(key, (int)sizeof key, f)) key[0] = '\0';
+        str_trim(key);
+        fclose(f);
+    }
+    if (!key[0]) {
+        fprintf(stderr,
+            "no network key: pass --key KEY / --key-file FILE / "
+            "$SALMONBOT_KEY / ./salmonnet.key\n(the key is shown in the "
+            "master's GUI, Workers tab)\n");
+        return 1;
+    }
+
+    const char *connect = connect_ep ? connect_ep : getenv("SALMONBOT_CONNECT");
+    if (!connect) connect = "tcp://127.0.0.1:5555";
+
+    /* --mesh-probe: TCP-connect the master endpoint, print a verdict, exit */
+    if (do_probe) {
+        char desc[512], res[64];
+        int st = mesh_probe_endpoint(connect, desc, sizeof desc, res, sizeof res);
+        printf("master probe\n");
+        printf("  connect: %s\n", connect);
+        printf("  resolved: %s\n", res[0] ? res : "(n/a)");
+        printf("  result:   %s\n", desc);
+        printf("  %s\n", st == 0
+               ? "PASS — the master's port answers; if authentication still "
+                 "fails, check the network key and node id"
+               : "FAIL — fix this before expecting the worker to authenticate");
+        return st == 0 ? 0 : 1;
+    }
+
+    /* --check-config for a worker prints the local view */
+    if (do_check) {
+        printf("worker '%s'\n", g_cfg.salmon.node_id);
+        printf("  master:  %s\n", connect);
+        printf("  engine:  %s\n", cfg_engine_path());
+        printf("  key:     %s\n", key[0] ? "(set)" : "(none)");
+        return 0;
+    }
+
+    signal(SIGINT,  on_signal);
+    signal(SIGTERM, on_signal);
+    signal(SIGPIPE, SIG_IGN);
+
+    LOGI("=== %s %s worker '%s' starting (master %s, config %s) ===",
+         BOT_NAME, BOT_VERSION, g_cfg.salmon.node_id, connect, cfg_path);
+
+    if (!mesh_worker_init(connect, key)) {
+        LOGE("cannot dial the master — check --connect; try --mesh-probe");
+        return 1;
+    }
+
+    worker_loop(NULL);
     return 0;
 }

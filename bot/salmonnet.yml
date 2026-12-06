@@ -1,0 +1,26 @@
+# salmonnet.yml — SalmonNet master network configuration.
+# Owned by the master's GUI (SalmonNet Console); hand edits are
+# picked up at startup, GUI edits are written back here.
+
+listen: "tcp://0.0.0.0:5555"            # master ROUTER bind endpoint
+network_key: 2c7f476f0628e4ac1078cb5bbb23f903a8b63454511e2abb078d7b1800228d22   # shared key: workers prove it, never send it
+heartbeat_ms: 5000           # worker heartbeat period
+worker_timeout_ms: 15000      # heartbeat silence = worker dead
+max_games_per_worker: 8  # per-worker game cap
+master_plays: true       # the master itself also plays games
+
+# engine book endpoints + coaching (pushed to every worker)
+chessdb_base: "https://www.chessdb.cn"
+tablebase_base: "https://tablebase.lichess.ovh"
+explorer_base: "https://explorer.lichess.ovh"
+cloud_base: "https://lichess.org"
+chat_commands_enabled: true
+annotate_default: false
+summary_on_finish: true
+analysis_depth: 12
+analysis_movetime_ms: 1000
+accept_draw_when_losing_cp: 600
+
+# No allowlist configured — open enrolment: any worker
+# that proves possession of the network key may join.
+# Add workers from the GUI's Workers tab.

@@ -39,6 +39,52 @@ static void do_our_move(Game *g, long wtime, long btime, long winc, long binc,
 static GameCtx *g_regs[64];
 static int      g_regs_n = 0;
 static pthread_mutex_t g_regs_mtx = PTHREAD_MUTEX_INITIALIZER;
+
+/* ── live stats registry (mesh heartbeats + master GUI) ─────────────
+ *
+ * Every running game thread owns one GameStat slot; it fills in oppo-
+ * nent/clock/eval fields as it learns them, and the worker's heartbeat
+ * builder + the master's GUI copy the registry out under the mutex. */
+
+static GameStat g_statreg[64];
+static bool     g_statreg_used[64];
+static pthread_mutex_t g_statreg_mtx = PTHREAD_MUTEX_INITIALIZER;
+
+static void stat_acquire(Game *g) {
+    g->stat = NULL;
+    pthread_mutex_lock(&g_statreg_mtx);
+    for (int i = 0; i < 64; i++) {
+        if (!g_statreg_used[i]) {
+            g_statreg_used[i] = true;
+            g->stat = &g_statreg[i];
+            memset(g->stat, 0, sizeof *g->stat);
+            snprintf(g->stat->game_id, sizeof g->stat->game_id, "%s", g->game_id);
+            g->stat->started_ms = now_ms();
+            g->stat->color = 0;
+            g->stat->wtime_ms = g->stat->btime_ms = -1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_statreg_mtx);
+}
+
+static void stat_release(Game *g) {
+    if (!g->stat) return;
+    pthread_mutex_lock(&g_statreg_mtx);
+    g_statreg_used[g->stat - g_statreg] = false;
+    g->stat->game_id[0] = '\0';
+    g->stat = NULL;
+    pthread_mutex_unlock(&g_statreg_mtx);
+}
+
+int game_stats_snapshot(GameStat *out, int max) {
+    int n = 0;
+    pthread_mutex_lock(&g_statreg_mtx);
+    for (int i = 0; i < 64 && n < max; i++)
+        if (g_statreg_used[i]) out[n++] = g_statreg[i];
+    pthread_mutex_unlock(&g_statreg_mtx);
+    return n;
+}
 static game_done_cb g_done_cb = NULL;
 
 void game_set_done_cb(game_done_cb cb) { g_done_cb = cb; }
@@ -131,6 +177,18 @@ bool game_is_active(const char *id) {
 }
 
 /* ── small helpers ─────────────────────────────────────────────── */
+
+/* record our own move (SAN + move source) into the live stats */
+static void stat_note_move(Game *g, Move m, const char *srcname) {
+    if (!g->stat) return;
+    char san[12] = "";
+    move_to_san(&g->board, m, san, sizeof san);
+    pthread_mutex_lock(&g_statreg_mtx);
+    snprintf(g->stat->my_last_move, sizeof g->stat->my_last_move, "%s", san);
+    if (srcname)
+        snprintf(g->stat->book_source, sizeof g->stat->book_source, "%s", srcname);
+    pthread_mutex_unlock(&g_statreg_mtx);
+}
 
 static void post_chat(Game *g, const char *room, const char *text) {
     char path[96], f_room[16], f_text[600];
@@ -465,6 +523,7 @@ static void do_our_move(Game *g, long wtime, long btime, long winc, long binc,
             bool accept_draw = opp_offers_draw && bm.offer_draw;
             LOGI("[%s] playing %s from %s", g->game_id, bm.uci,
                  books_source_name(bm.source));
+            stat_note_move(g, m, books_source_name(bm.source));
             if (post_move(g, bm.uci, accept_draw)) {
                 g->submitted_plies++;
                 make_move(&g->board, m);
@@ -517,6 +576,16 @@ static void do_our_move(Game *g, long wtime, long btime, long winc, long binc,
     g->st_time  = r.time_ms; g->st_depth = r.depth;
     g->st_score = r.score;  g->st_mate = r.mate; g->st_mate_in = r.mate_in;
 
+    if (g->stat) {
+        pthread_mutex_lock(&g_statreg_mtx);
+        g->stat->has_stats = true;
+        g->stat->nodes = r.nodes; g->stat->nps = r.nps;
+        g->stat->depth = r.depth;
+        g->stat->eval_cp = r.mate ? mate_to_cp(r.mate_in) : r.score;
+        g->stat->mate_in = r.mate ? r.mate_in : 0;
+        pthread_mutex_unlock(&g_statreg_mtx);
+    }
+
     int our_eval = r.mate ? mate_to_cp(r.mate_in) : r.score;
     push_score(g, our_eval);
 
@@ -554,6 +623,7 @@ static void do_our_move(Game *g, long wtime, long btime, long winc, long binc,
         /* apply to our board copy for consistency + start next pre-analysis */
         Move m = uci_to_move(&g->board, uci);
         if (m != NULL_MOVE) {
+            stat_note_move(g, m, "engine");
             make_move(&g->board, m);
             char mu[8]; move_to_uci(m, mu);
             if (strlen(g->moves_uci) + 8 < sizeof g->moves_uci) {
@@ -627,6 +697,16 @@ static void handle_game_full(Game *g, JVal *j) {
          g->has_clock ? "clock" : (g->is_corr ? "correspondence" : "?"),
          g->rated ? ", rated" : "");
 
+    if (g->stat) {
+        pthread_mutex_lock(&g_statreg_mtx);
+        snprintf(g->stat->opp_name, sizeof g->stat->opp_name, "%s", g->opp_name);
+        snprintf(g->stat->perf_name, sizeof g->stat->perf_name, "%s", g->perf_name);
+        g->stat->color   = (g->my_color == BLACK);
+        g->stat->rated   = g->rated;
+        g->stat->is_corr = g->is_corr;
+        pthread_mutex_unlock(&g_statreg_mtx);
+    }
+
     /* state payload is processed like a gameState event */
     JVal *state = j_get(j, "state");
     if (state) {
@@ -675,6 +755,27 @@ static void handle_game_state(Game *g, JVal *j) {
         snprintf(g->opp_last_uci, sizeof g->opp_last_uci, "%.7s",
                  sp ? sp + 1 : g->moves_uci);
         g->opp_moved = true;
+        /* SAN of the opponent's move for the stats view: replay the
+         * position before their move (cheap: once per opponent move) */
+        if (g->stat) {
+            Board pb;
+            char cut[4096];
+            snprintf(cut, sizeof cut, "%s", moves ? moves : "");
+            char *last_sp = strrchr(cut, ' ');
+            if (last_sp) *last_sp = '\0'; else cut[0] = '\0';
+            if (strcmp(g->initial_fen, "startpos") == 0)
+                board_start_pos(&pb);
+            else if (!board_from_fen(&pb, g->initial_fen))
+                pb = g->board;
+            apply_uci_moves(&pb, cut, NULL, 0);
+            Move om = uci_to_move(&pb, g->opp_last_uci);
+            char osan[12] = "";
+            if (om != NULL_MOVE) move_to_san(&pb, om, osan, sizeof osan);
+            pthread_mutex_lock(&g_statreg_mtx);
+            snprintf(g->stat->opp_last_move, sizeof g->stat->opp_last_move,
+                     "%s", osan[0] ? osan : g->opp_last_uci);
+            pthread_mutex_unlock(&g_statreg_mtx);
+        }
     } else if (we_moved) {
         g->opp_moved = false;
     }
@@ -682,6 +783,14 @@ static void handle_game_state(Game *g, JVal *j) {
     g->board = nb;
     g->current_ply = new_ply;
     g->last_state_ms = now_ms();
+
+    if (g->stat) {
+        pthread_mutex_lock(&g_statreg_mtx);
+        g->stat->ply = new_ply;
+        g->stat->wtime_ms = wtime;
+        g->stat->btime_ms = btime;
+        pthread_mutex_unlock(&g_statreg_mtx);
+    }
 
     /* our moves completed should match submitted; resync on gap */
     int our_done = (g->my_color == WHITE) ? (new_ply + 1) / 2 : new_ply / 2;
@@ -877,11 +986,13 @@ void *game_thread(void *arg) {
     g.help_on = g_cfg.salmon.annotate_default;
     g.started_ms = now_ms();
     g.last_state_ms = now_ms();
+    stat_acquire(&g);
 
     /* engine */
     g.eng = engine_spawn();
     if (!g.eng) {
         LOGE("[%s] no engine — bailing", g.game_id);
+        stat_release(&g);
         atomic_fetch_sub(&g_games_active, 1);
         atomic_store(&gc->done, true);
         return NULL;
@@ -896,6 +1007,7 @@ void *game_thread(void *arg) {
         if (g.hs) break;
         if (++attempts > 5 || atomic_load(&gc->stop)) {
             LOGE("[%s] cannot open game stream", g.game_id);
+            stat_release(&g);
             engine_destroy(g.eng);
             atomic_fetch_sub(&g_games_active, 1);
             atomic_store(&gc->done, true);
@@ -990,6 +1102,7 @@ void *game_thread(void *arg) {
     }
     save_pgn_record(&g);
 
+    stat_release(&g);
     http_stream_close(g.hs);
     engine_destroy(g.eng);
     atomic_fetch_sub(&g_games_active, 1);

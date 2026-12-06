@@ -1,11 +1,24 @@
 /*
- * bot.h — SalmonBot: Lichess gateway for SalmonEngine, ZeroMQ-meshed
- * across machines so many games can run in parallel.
+ * bot.h — SalmonBot: Lichess gateway for SalmonEngine, distributed over
+ * a ZeroMQ star network so many games can run in parallel across many
+ * machines.
  *
- * The configuration schema mirrors lichess-bot-devs/lichess-bot's
- * config.yml (token / engine / online_moves / challenge / correspondence /
- * greeting / matchmaking), with SalmonBot-only extras under `salmon:`.
- * See README.md in this directory for the architecture overview.
+ * Roles (see main.c):
+ *   master  (--master)   — one per network: binds a ROUTER, runs the FLTK
+ *                           GUI (SalmonNet Console), opens the lichess event
+ *                           stream, filters/accepts challenges and assigns
+ *                           each game to the least-loaded authenticated
+ *                           worker (or plays it locally).
+ *   worker  (--worker,   — any number: connects a DEALER to the master,
+ *           default)       authenticates with the shared network key, and
+ *                          receives its whole configuration (lichess token,
+ *                           engine profile, limits) from the master.
+ *
+ * The lichess-bot-compatible part of config.yml (token / engine /
+ * challenge / ...) is still read, but everything Salmon-specific — the
+ * old `salmon:` section — lives in the master's GUI now (saved to
+ * salmonnet.yml; see netcfg.h).  Workers need no config at all beyond
+ * --connect / --node-id / --key.
  */
 #ifndef SALMONBOT_BOT_H
 #define SALMONBOT_BOT_H
@@ -17,6 +30,10 @@
 #include <stdint.h>
 #include <stdarg.h>
 #include <stdatomic.h>
+#ifdef __cplusplus
+/* C11 atomics as seen from the C++ GUI (gui.cxx includes bot.h) */
+typedef std::atomic<int>  atomic_int;
+#endif
 #include <pthread.h>
 #include <time.h>
 #include <unistd.h>
@@ -35,9 +52,21 @@
 #include "movegen.h"
 #include "bitboard.h"
 #include "types.h"
+#include "netcfg.h"
 
 #define BOT_NAME    "SalmonBot"
-#define BOT_VERSION "2.0.3"
+#define BOT_VERSION "3.0.0"
+
+/* mesh limits */
+#define MESH_MAX_WORKERS            32   /* concurrent workers on a master  */
+#define MESH_MAX_GAMES_PER_WORKER  16   /* games reported per heartbeat      */
+#define MESH_PROTO_VERSION           2   /* hello/welcome protocol version    */
+
+/* roles (main.c; no flag = ROLE_WORKER per the --worker/--master spec) */
+#define ROLE_WORKER 0
+#define ROLE_MASTER 1
+extern int g_role;                  /* ROLE_MASTER or ROLE_WORKER          */
+extern int g_headless;              /* master only: run without the GUI     */
 
 /* ── configuration (config.yml, lichess-bot schema) ──────────────── */
 
@@ -149,14 +178,10 @@ typedef struct {
 } MatchmakingCfg;
 
 typedef struct {
-    char node_id[64];
-    char mesh_listen[128], mesh_peer[128];
-    char peer_id[64];               /* expected node_id of the OTHER machine;
-                                       enables split-brain fencing when set */
-    bool partition;
+    char node_id[64];               /* --node-id / hostname (was salmon:) */
     int  max_games_per_node;
     int  hb_interval_ms, peer_timeout_ms;
-    char engine_path[512];
+    char engine_path[512];          /* --engine-path local override          */
     char log_file[512];
     /* online-book endpoint overrides (prod defaults in config.c) */
     char chessdb_base[192], tablebase_base[192];
@@ -166,8 +191,7 @@ typedef struct {
     int  analysis_depth, analysis_movetime_ms;
     int  accept_draw_when_losing_cp;
     bool summary_on_finish;
-    char token_file[256];
-} SalmonCfg;
+} SalmonCfg;   /* filled from salmonnet.yml / the GUI / CLI — NOT config.yml */
 
 typedef struct {
     char token[256];
@@ -198,7 +222,14 @@ extern volatile sig_atomic_t g_stop;
 extern atomic_int g_games_active;   /* games this node is running */
 extern char     g_my_username[64];
 
+/* lichess status for the GUI (main.c writes, gui.cxx reads) */
+extern char g_lichess_status[64];   /* "stream open" / "no token" ... */
+extern bool g_leader_active;        /* event stream running           */
+
 bool cfg_load(const char *path, char *err, size_t errcap);
+/* write the lichess-bot-compatible subset of g_cfg back to a YAML file
+ * (the GUI's "Save" writes config.yml + salmonnet.yml) */
+bool cfg_save_yaml(const char *path);
 int  cfg_perf_rating(const char *perf_name);   /* -1 if unknown */
 void cfg_books_init(void);                     /* open polyglot books */
 const char *cfg_engine_path(void);             /* engine.dir/name or salmon override */
@@ -230,6 +261,24 @@ int   fd_readline(int fd, char *buf, int cap, int timeout_ms,
 /* substitute {me}/{opponent} and strip other {words} (upstream greeting) */
 void  greet_substitute(const char *tmpl, const char *me, const char *opponent,
                        char *out, size_t cap);
+
+/* ── log ring (util.c) — drained by the GUI's Log tab ───────────────── */
+#define LOG_RING_LINES 512
+#define LOG_RING_COLS  220
+
+typedef struct {
+    char lines[LOG_RING_LINES][LOG_RING_COLS];   /* "<stamp> LVL msg"     */
+    int  head;                   /* next slot to write                     */
+    int  count;                  /* total lines ever written (mod wrap)     */
+    pthread_mutex_t mtx;
+} LogRing;
+
+extern LogRing g_logring;
+
+/* Pull up to `max` ring lines into out[].  `cursor` is the caller's read
+ * position (start at 0): returns the new cursor.  Lines are copied without
+ * locking beyond the copy itself. */
+long  log_ring_drain(long cursor, char out[][LOG_RING_COLS], int max);
 
 /* ── json.c ──────────────────────────────────────────────────────── */
 
@@ -421,49 +470,98 @@ typedef struct {
 void books_decide(Game *g, long my_time_ms, BookMove *bm);
 const char *books_source_name(int source);
 
-/* ── mesh.c — ZeroMQ ROUTER/DEALER mesh ──────────────────────────── */
+/* ── mesh.c — ZeroMQ star network: master ROUTER, worker DEALERs ─────
+ *
+ * Protocol (JSON frames; routing envelope = the worker's node_id):
+ *   worker→master {"t":"hello","id":..,"nonce":..,"proof":..,"proto":2}
+ *   master→worker {"t":"welcome","ok":true,"nonce":..,"proof":..,"hb":..,
+ *                  "max":..,"cfg":{...full worker config bundle...}}
+ *   master→worker {"t":"welcome","ok":false,"reason":..}
+ *   worker→master {"t":"hb","id":..,"load":..,"max":..,"games":[...]}
+ *   master→worker {"t":"assign","g":"<gameId>"}
+ *   worker→master {"t":"ack"|"nack","g":"<gameId>"}
+ *   master→worker {"t":"cfg","cfg":{...}}   runtime reconfig push
+ *   master→worker {"t":"kick","reason":..}
+ *   either       {"t":"bye"}
+ *
+ * proof = sha256_hex(network_key + "|" + node_id + "|" + nonce), so both
+ * sides prove possession of the shared key without ever sending it.
+ */
 
+/* live per-game engine statistics — filled by each game thread, copied
+ * out by the mesh heartbeats and the GUI (see game.c's registry).
+ * (kept ahead of the mesh declarations: WorkerState embeds it) */
 typedef struct {
-    _Atomic bool   peer_alive;
-    _Atomic int    peer_load, peer_max;
-    char           peer_id[64];
-    _Atomic bool   peer_knows_us;
-    _Atomic double peer_last_seen;
-    long           hb_sent;        /* main-thread only: heartbeats we sent */
-    long           msg_recv;      /* main-thread only: mesh messages we got */
-} MeshState;
+    char  game_id[16];
+    char  opp_name[64];
+    char  perf_name[24];         /* bullet/blitz/... or ""             */
+    int   color;                  /* 0 = we are white, 1 = black          */
+    bool  rated;
+    bool  is_corr;
+    int   ply;
+    char  my_last_move[12];       /* SAN of our last move, "" none       */
+    char  opp_last_move[12];      /* SAN of opponent's last move          */
+    int   eval_cp;                /* centipawns, OUR POV, mate-adjusted   */
+    int   mate_in;                /* 0 = none, else plies (signed)       */
+    int   depth;
+    long  nodes, nps;
+    long  wtime_ms, btime_ms;     /* lichess-reported clocks              */
+    char  book_source[12];        /* engine/polyglot/chessdb/... or ""    */
+    long  started_ms;
+    bool  has_stats;               /* a search completed at least once     */
+} GameStat;
 
-extern MeshState g_mesh;
+/* what the master remembers about each worker (auth + last snapshot) */
+typedef struct {
+    char  id[64];               /* node_id (= ZeroMQ routing id)         */
+    char  note[80];             /* free-form note from the allowlist     */
+    bool  allowlisted;          /* is in the salmonnet.yml allowlist     */
+    bool  authed;               /* key proof verified                     */
+    bool  online;               /* heartbeat within worker_timeout_ms     */
+    int   load, max;            /* last reported games / capacity          */
+    long  last_seen_ms;         /* monotonic ms of last heartbeat          */
+    long  since_ms;             /* when it first appeared                  */
+    char  err[96];              /* last rejection reason ("", or ...)     */
+    int   n_games;
+    GameStat games[MESH_MAX_GAMES_PER_WORKER];
+    long  msgs;                 /* messages received from it              */
+} WorkerState;
 
-bool  mesh_init(void);
-void  mesh_shutdown(void);
-/* Polls ROUTER+DEALER; processes heartbeats, assignments, acks.
- * Returns true if a message was handled. */
-bool  mesh_poll(int timeout_ms);
-void  mesh_send_hb(void);
-bool  mesh_send_assign(const char *game_id);
-bool  mesh_send_ack(const char *game_id, bool took);
-bool  mesh_send_bye(void);
-/* called from main thread when mesh delivered an "assign" to US */
+/* snapshot for the GUI (copy under the mesh mutex) */
+typedef WorkerState WorkerSnap;
+
+/* master side */
+bool  mesh_master_init(const char *listen_ep);
+void  mesh_master_shutdown(void);
+void  mesh_master_poll(int timeout_ms);
+bool  mesh_master_assign(const char *game_id, const char *node_id);
+void  mesh_master_broadcast_cfg(void);      /* push current cfg bundle  */
+void  mesh_master_kick(const char *node_id, const char *reason);
+int   mesh_master_snapshot(WorkerSnap *out, int max);
+int   mesh_master_online_workers(void);     /* authed + alive           */
+bool  mesh_master_pick_worker(char *out, size_t cap);   /* least loaded */
+
+/* worker side */
+bool  mesh_worker_init(const char *connect_ep, const char *key);
+void  mesh_worker_shutdown(void);
+bool  mesh_worker_poll(int timeout_ms);
+bool  mesh_worker_authed(void);
+void  mesh_worker_tick(void);                /* heartbeat when due       */
+void  mesh_worker_send_ack(const char *game_id, bool took);
+void  mesh_worker_send_bye(void);
+/* called from the worker main loop when the master assigned a game */
 typedef void (*mesh_assign_cb)(const char *game_id);
 void  mesh_set_assign_cb(mesh_assign_cb cb);
-/* ack/nack inbox drained by the main loop */
-typedef struct { char t; char game[16]; } MeshInbox;
+/* ack/nack inbox drained by the master loop */
+typedef struct { char t; char game[16]; char node[64]; } MeshInbox;
 int   mesh_drain_inbox(MeshInbox *out, int max);
-int   mesh_peer_load(void);
-int   mesh_peer_max(void);
-/* Leader status (recomputed on each heartbeat / timeout).
- * With salmon.peer_id configured, the lowest node_id wins even during a
- * network split (fencing: the higher node stays follower so two nodes can
- * never both open the shared account's event stream on lichess). */
-bool  mesh_i_am_leader(void);
-bool  mesh_peer_available(void);
 
-/* Raw TCP reachability check of salmon.mesh_peer (no ZeroMQ involved).
+/* Raw TCP reachability check of an endpoint (no ZeroMQ involved).
  * Returns: 0 reachable, 1 refused, 2 timeout/no route, 3 DNS failure,
  * 4 probe not applicable (ipc:// etc.), -1 bad address.  `desc` receives a
  * short human-readable result; `resolved` the addrinfo presentation. */
-int   mesh_probe_peer(char *desc, size_t cap, char *resolved, size_t rcap);
+int   mesh_probe_endpoint(const char *endpoint, char *desc, size_t cap,
+                          char *resolved, size_t rcap);
 
 /* ── game.c — one thread per game ────────────────────────────────── */
 
@@ -475,6 +573,9 @@ bool  game_is_active(const char *id);
 void  game_reap(void);      /* join finished threads (calls done_cb) */
 void  game_stop_all(void);
 void  game_join_all(void);
+
+/* copy up to `max` live games into out; returns the number copied */
+int   game_stats_snapshot(GameStat *out, int max);
 
 /* per-game context shared with books.c (defined in game.c) */
 struct Game {
@@ -538,6 +639,10 @@ struct Game {
     long started_ms;
     bool over;
     char final_status[24];
+
+    /* live stats block in the shared registry (game.c), for the GUI and
+     * the mesh heartbeats; owned by this game's thread                    */
+    GameStat *stat;
 
     void *ctx;                  /* GameCtx */
 };

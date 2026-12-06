@@ -1,38 +1,63 @@
 # SalmonBot — distributed Lichess gateway for SalmonEngine
 
-A pure-C Lichess bot client that runs **SalmonEngine** across a
-**ZeroMQ-meshed pair of machines**, so many players can play against it at
-the same time. One binary, **one lichess-bot-style `config.yml` per machine**.
-
-SalmonBot's configuration schema and API behaviour mirror
-[`lichess-bot-devs/lichess-bot`](https://github.com/lichess-bot-devs/lichess-bot)
-(the upstream Python bot framework): the same key names, the same semantics,
-plus SalmonBot-only extras under `salmon:`. Upstream's real
-`config.yml.default` parses as-is (verified by the test suite), and the
-`config.yml.default` shipped here is a drop-in cousin.
+A pure-C Lichess bot client that plays **SalmonEngine** across a
+**ZeroMQ star network of many machines**, so many players can play
+against it at the same time — with an **FLTK console on the master**
+in the best X11 tradition: chunky 1-bit XPM icons, engraved grey boxes
+and monospaced list views.  If it works, don't fix it.
 
 ```
-        ┌──────────── machine 1 (node "alpha") ────────────┐
-        │ salmonbot ── ROUTER :5555   ┌──────────────┐    │
-        │  ├─ lichess event stream    │ salmonengine │    │ ← one engine
-        │  ├─ game threads × N        └──────────────┘    │   per game
-        │  └─ chat + blunder coaching                      │
-        └───────────────────────┬─────────────────────────┘
-                                │ ZeroMQ (assign/ack/hb)
-        ┌──────────── machine 2 (node "beta") ─────────────┐
-        │ salmonbot ── ROUTER :5556   ┌──────────────┐     │
-        │  ├─ game threads × N        │ salmonengine │     │
-        │  └─ chat + blunder coaching └──────────────┘     │
-        └───────────────────────────────────────────────────┘
+                ┌──────────────── master (--master) ───────────────┐
+                │ SalmonNet Console (FLTK GUI)                     │
+                │  • every current game + engine statistics        │
+                │  • worker enrolment & network key management     │
+                │  • engine profile & lichess settings             │
+                │ ROUTER tcp://0.0.0.0:5555   ┌──────────────┐    │
+                │  ├─ lichess event stream    │ salmonengine │    │
+                │  └─ assigns games           └──────────────┘    │
+                └──────┬───────────────────┬───────────────────────┘
+        authenticated │                   │  authenticated
+     ┌── worker ─────▼──┐        ┌── worker ▼──────────┐
+     │ DEALER, --worker  │        │ DEALER, --worker    │
+     │ ┌──────────────┐ │        │ ┌──────────────┐    │
+     │ │ salmonengine │ │  ...    │ │ salmonengine │    │
+     │ └──────────────┘ │        │ └──────────────┘    │
+     └───────────────────┘        └─────────────────────┘
 ```
 
-Both machines hold tokens of the **same Lichess bot account**.  The node with
-the lowest `node_id` that is alive is the *leader*: it alone opens the Lichess
-event stream, applies the challenge filter, and on every `gameStart` decides
-which machine plays the game (fewer games wins; ties stay local).  The other
-node opens that game's own stream with its own token and plays it with its own
-engine.  If a node dies (>15 s without heartbeats) the survivor takes over
-everything; when it returns, the higher-id node steps down automatically.
+**One master per lichess account.**  It binds a ZeroMQ ROUTER, opens the
+event stream, filters and accepts challenges, and hands every game to the
+least-loaded authenticated worker — or plays it itself.  **Any number of
+workers.**  Each one dials the master, proves possession of the shared
+network key with a sha256 challenge/response (the key itself never
+crosses the wire), and then receives *everything* — lichess token, engine
+profile, limits — from the master.  A worker needs no config file at all:
+just the master's address, a node id and the network key.
+
+## Roles & flags
+
+| invocation | behaviour |
+|---|---|
+| `salmonbot --master` | the network master: FLTK GUI, lichess event stream, game assignment.  `--headless` runs the same master without a GUI (for servers) |
+| `salmonbot --worker` | a worker: dial the master, authenticate, play assigned games, report stats |
+| `salmonbot` | **no role flag = worker** (per convention) |
+
+```
+salmonbot --master [--headless] [--listen tcp://0.0.0.0:5555]
+                     [-c config.yml] [--upgrade]
+salmonbot --worker --connect tcp://master:5555 --node-id NAME
+                     (--key KEY | --key-file FILE | $SALMONBOT_KEY)
+                     [--engine-path PATH] [-c config.yml]
+salmonbot --worker --mesh-probe      # TCP-probe the master endpoint, exit
+```
+
+- `--node-id` defaults to `$SALMONBOT_NODE_ID` or the hostname; worker
+  ids must be unique.
+- `--key` also comes from `$SALMONBOT_KEY` or a `./salmonnet.key` file.
+- `--engine-path` lets a worker keep a different engine location than
+  the master's (otherwise the pushed `engine.dir/name` is used).
+- `--check-config/-t` dumps the resolved settings; `--upgrade/-u`
+  upgrades the lichess account to a BOT (once, irreversible).
 
 ## Build
 
@@ -40,115 +65,95 @@ everything; when it returns, the higher-id node steps down automatically.
 cd bot && make
 ```
 
-Dependencies: `libzmq` (the runtime `.so.5` suffices — a minimal ABI header
-is bundled in `src/zmqdecl.h`; install `libzmq3-dev` for the official one),
-`libpthread`, the `curl` CLI (used as an HTTP subprocess — no libcurl dev
-headers needed), and the engine sources (`../src/board.c` etc. are linked for
-FEN/SAN/move handling; the engine binary itself is spawned per game).
+Dependencies: `libzmq` (the runtime `.so.5` suffices — a minimal ABI
+header is bundled in `src/zmqdecl.h`), `libpthread`, the `curl` CLI
+(used as an HTTP subprocess — no libcurl dev headers needed), the
+engine sources (`../src/board.c` etc. are linked for FEN/SAN/move
+handling; the engine binary itself is spawned per game), and
+**optionally FLTK 1.3** (`fltk-config` on PATH or
+`FLTK_CONFIG=/path/to/fltk-config make`) which builds the master's GUI.
+Without FLTK the master still runs (`--headless` implied with a notice).
 
-## Configure (per machine)
+## The GUI (SalmonNet Console)
 
-Copy `config.yml.default` to `config.yml`. The important bits:
+`salmonbot --master` opens the console; every current game on the
+network is shown live:
+
+- **Games tab** — every game (on the master *and* every worker), the
+  worker playing it, opponent, colour, category, ply, evaluation,
+  search depth, nodes, NPS and the move source (engine / polyglot /
+  chessdb / tablebase / explorer).  Selecting a game fills a detail
+  pane with the xboard-style evaluation bar, last moves (SAN), clocks
+  and all engine statistics — refreshed from each worker's heartbeat.
+- **Workers tab** — the worker fleet: id, state (AUTHENTICATED /
+  handshaking / rejected + reason), load, heartbeat age, uptime, note;
+  add/remove/kick buttons; the network settings (listen endpoint,
+  heartbeat, timeouts, per-worker game cap, master-plays toggle) which
+  are saved to `salmonnet.yml`; and the **network key** with one-click
+  **enrollment command** (`--worker --connect ... --node-id ... --key
+  ...`) to paste on the worker machine.
+- **Engine tab** — the engine profile pushed to every worker: engine
+  binary, Threads/Hash/OwnBook, polyglot books, online books
+  (chessdb / cloud / explorer / online endgame tablebase) with all
+  their knobs, book endpoint overrides (mirrors), draw/resign policy,
+  coaching settings.  *Apply to network* pushes immediately.
+- **Lichess tab** — token (secret field), URL, challenge filter,
+  time controls, matchmaking, PGN directory; *Save & activate*
+  writes `config.yml`.
+- **Log tab** — the running log, colour-coded by level.
+
+Dev hook: `SALMONBOT_GUI_SHOT=file.ppm SALMONBOT_GUI_TAB=n
+SALMONBOT_GUI_SHOT_SECS=5 ./salmonbot --master` renders tab *n* once
+and exits (used to test the GUI headlessly under Xvfb).
+
+## Configuration — and what happened to `salmon:`
+
+`config.yml` keeps the **lichess-bot-compatible** schema (token, engine
+dir/name, polyglot, online_moves, draw_or_resign, challenge,
+correspondence, greeting, matchmaking — the same keys as upstream
+`lichess-bot`), and `config.yml.default` documents it.
+
+**The old `salmon:` section is gone from config.yml.**  Those settings
+are defined in the master's GUI now and stored in **`salmonnet.yml`**
+(the file the GUI writes; a headless master can hand-edit it):
 
 ```yaml
-token: "xxxxxxxx"                  # lichess.org → API tokens
-engine:
-  dir: "../build-avx512/src"       # engine binary location
-  name: "engine"
-challenge:
-  concurrency: 2                   # account-wide game cap (split across nodes)
-salmon:
-  node_id: alpha                   # beta on machine 2 — LOWER id leads
-  peer_id: beta                   # the OTHER machine's node_id (fencing)
-  mesh_listen: "tcp://0.0.0.0:5555"
-  mesh_peer:   "tcp://beta.lan:5555"
+listen: "tcp://0.0.0.0:5555"     # master ROUTER bind endpoint
+network_key: <64 hex chars>      # shared key; generated on first run
+heartbeat_ms: 5000               # worker heartbeat period
+worker_timeout_ms: 15000         # heartbeat silence = worker dead
+max_games_per_worker: 8         # per-worker game cap
+master_plays: true               # the master itself also plays games
+workers:                        # allowlist (absent = open enrolment)
+  - id: garage-1
+    note: the rack in the garage
+chessdb_base: "https://www.chessdb.cn"     # book endpoints (mirrors
+tablebase_base: "https://tablebase.lichess.ovh"  # welcome) + coaching
+explorer_base: "https://explorer.lichess.ovh"     # knobs, all pushed
+cloud_base: "https://lichess.org"                 # to the workers
+chat_commands_enabled: true
+annotate_default: false
+analysis_depth: 12
+analysis_movetime_ms: 1000
+accept_draw_when_losing_cp: 600
+summary_on_finish: true
 ```
 
-Set `peer_id` on **both** machines (A: `node_id: alpha`/`peer_id: beta`,
-B: `node_id: beta`/`peer_id: alpha`).  It enables split-brain fencing: the
-higher `node_id` never self-elects leader while `mesh_peer` is configured,
-so even with the mesh completely down the two machines cannot fight over the
-account's event stream (see *Mesh troubleshooting* below).
+Workers receive all of this (plus the token and the lichess-bot
+settings) in the master's `welcome` message after authentication, and
+runtime updates whenever the GUI's *Apply to network* fires.
 
-Token scopes: `bot:play`, `challenge:accept`, `challenge:decline`.  The
-account must be upgraded to a bot account once — run
-`./salmonbot --upgrade` (irreversible) or
-`curl -X POST https://lichess.org/api/bot/account/upgrade -H "Authorization: Bearer $TOKEN"`.
+### Security model
 
-Run: `./salmonbot` (from the directory holding `config.yml`;
-`./salmonbot --config FILE` to relocate it, `./salmonbot --check-config`
-to dump the parsed settings and exit, `./salmonbot --mesh-probe` to test TCP
-reachability of `mesh_peer` from this machine and exit).
-
-### lichess-bot-compatible sections (same keys, same semantics)
-
-- **`engine.online_moves`** — the headline feature:
-  - `chessdb_book` — [chessdb.cn](https://www.chessdb.cn/) opening book.
-    `move_quality: all|good|best` maps to the real cdb actions
-    `query`/`querybest`/`querypv` (best additionally honours `min_depth`).
-    Gated on remaining time (`min_time`) and starting clock (`max_time`).
-  - `lichess_cloud_analysis` — lichess `/api/cloud-eval` (good/best
-    qualities, `max_score_difference`, `min_depth`, `min_knodes`).
-  - `lichess_opening_explorer` — explorer.lichess.ovh (`source:
-    lichess|masters|player`, `sort: winrate|games_played`, `min_games`).
-  - `online_egtb` — online endgame tablebase, `source: lichess`
-    (tablebase.lichess.ovh, wdl from `category`, honouring `max_pieces`,
-    no-castling gate) or `source: chessdb` (querypv/queryall with chessdb's
-    score→wdl mapping).  `move_quality: best|suggest`.
-  - `max_out_of_book_moves` stops the online *opening* books after N misses
-    (tablebases keep working); `max_depth` limits book plies; `max_retries`
-    retries failed lookups.
-  - Move priority exactly as upstream `play_move()`: polyglot → online EGTB
-    → chessdb → cloud → explorer → engine.
-- **`engine.polyglot`** — offline polyglot `.bin` books with upstream's
-  `weighted_random` / `uniform_random` / `best_move` selection,
-  `min_weight` + `normalization: none|sum|max`, `max_depth`.  The polyglot
-  zobrist table is the published one (verified against python-chess on
-  startpos and a middlegame FEN).
-- **`engine.draw_or_resign`** — `resign_enabled`/`resign_score`/`resign_moves`
-  (consecutive bad scores), `offer_draw_*` (near-draw rolling scores +
-  piece cap), `resign_for_egtb_minus_two` / `offer_draw_for_egtb_zero`
-  driven by tablebase wdl.
-- **`engine.uci_options`** — `Threads`, `Hash`, `OwnBook` (others are sent
-  verbatim; salmonengine ignores unknown options) and `go_commands`
-  (`movetime`/`nodes`/`depth` overrides of the clock budget).
-- **`challenge`** — upstream `model.py` filter semantics: `variants`,
-  `time_controls` (speed list; clock games bounded by `min/max_base`,
-  `min/max_increment`; correspondence by `min/max_days`; unlimited needs
-  `max_days: .inf`), `modes`, `accept_bot`/`only_bot`, `min_rating`/
-  `max_rating`/`rating_difference` (against your own perf rating),
-  `block_list`/`allow_list`, `max_simultaneous_games_per_user`,
-  `concurrency` + `games_reserved_for_humans` + `sort_by`/`preference`.
-  Supported challenges are **queued** and accepted as capacity frees, with
-  the same decline reasons (`noBot`, `onlyBot`, `timeControl`, `variant`,
-  `casual`/`rated`, `generic`, `later`).
-- **timing / lifecycle** — `move_overhead`, `abort_time` (abortable-game
-  inactivity abort), `fake_think_time` (upstream's
-  `remaining*0.025*0.99^(ply-10)`), `rate_limiting_delay`,
-  `max_takebacks_accepted` (accepted takebacks are counted),
-  `quit_after_all_games_finish`, `correspondence` (`move_time`,
-  `checkin_period` rescans of `/api/account/playing`, `disconnect_time`),
-  `greeting` (`{me}`/`{opponent}` substitution, player + spectator rooms,
-  goodbye at game end), `pgn_directory` (finished games exported from
-  `/game/export/{id}`), `matchmaking` (idle-time challenges to random online
-  bots within your rating window).
-- **First move** budget is fixed 10 s (lichess's 30 s first-move limit),
-  correspondence uses `correspondence.move_time`, clock games use
-  `wtime/30 + winc/2` minus overhead — the bot computes the budget itself
-  because salmonengine's `go` has a depth-limited default that would
-  otherwise ignore clock games.
-
-### SalmonBot-only extras (`salmon:`)
-
-`node_id`, `mesh_listen`/`mesh_peer`/`partition`/`max_games_per_node`
-(the mesh), `engine_path` (override when engine.dir/name doesn't resolve),
-`chessdb_base`/`tablebase_base`/`explorer_base`/`cloud_base` (point books at
-mirrors or a local mock; production hosts are **compiled-in defaults**, so
-these keys are optional — unset or empty values are repaired at startup
-and reported with a WARN), `chat_commands_enabled`,
-coaching (`annotate_default`, `analysis_depth`, `analysis_movetime_ms`,
-`accept_draw_when_losing_cp`, `summary_on_finish`), `log_file`,
-`token_file` (secret kept out of the config).
+- Workers prove possession of the shared network key:
+  `proof = sha256_hex(key + "|" + node_id + "|" + nonce)` — the key
+  never crosses the wire, and both sides are authenticated (the master
+  must prove it too before the worker trusts its pushed config).
+- The allowlist (when non-empty) pins which node ids may join; unknown
+  ids and bad proofs are rejected with a reason that shows up in the
+  GUI's worker list.
+- The master pushes the lichess token to authenticated workers —
+  treat the mesh like the account: keep the key private.
 
 ## What players get in game chat
 
@@ -160,153 +165,70 @@ The opponent can type commands (default prefix `!`):
 | `!eval` | engine's current evaluation from both sides |
 | `!togglehelp` | turns move-quality coaching on/off **for that game** |
 | `!help` | the command list |
-| `!ping` | which mesh node answered + how many games it runs |
+| `!ping` | which node answered + how many games it runs |
 | `!about` | version blurb |
 
-With coaching ON (off by default, enabled per game via `!togglehelp`),
-after every opponent move the bot classifies it and replies in a friendly,
-playful tone, e.g.:
-
-- Blunder — *"Ouch! Qb6 dropped 1013cp — the engine liked Nc6. Shake it off,
-  plenty of fight left!"*
-- Mistake — *"Hmm, h5 let 384cp slip away... Rxb8 keeps things tidy."*
-- Brilliant — *"Brilliant!! Nf3 — the engine's #1 pick in a spot that looked
-  scary. Superb!"* (played the engine's best move while material-down or
-  while losing)
-
-Classification model (cheap and explainable): while the opponent is
-thinking, the engine pre-analyses their position (depth
-`analysis_depth`, time-capped).  When they move and the engine searches its
-reply, `loss = eval_before(opponent POV) + eval_reply(engine POV)`.  Loss
-bands: ≤20 excellent, ≤90 good, ≤200 inaccuracy, ≤450 mistake, worse =
-blunder; matching the pre-analysis best move = best; best move **and** (sac
-or saving-move context) = brilliant.  At game end the bot posts a short tally
-if coaching was on.
-
-## Mesh troubleshooting
-
-Both nodes print `leadership: I am the leader now` and the event stream
-loops `open → dropped → reconnect`?  That is the split-brain signature: the
-two machines cannot see each other's heartbeats, so both self-elect and then
-fight over the same account's event stream (Lichess allows one stream per
-account and kills the older one on each reconnect).
-
-1. **Prove which direction is broken** — on each machine run
-
-   ```
-   ./salmonbot --mesh-probe
-   ```
-
-   It TCP-connects to this machine's `salmon.mesh_peer` and says exactly:
-   - `TCP connect OK` — network fine; look at configs/node ids next.
-   - `REFUSED` — the peer machine is up but nothing listens: salmonbot is
-     not running there, or its `mesh_listen` port differs.
-   - `TIMED OUT` — packets dropped: firewall / security group / NAT, or the
-     peer is down.  Note the peer's ROUTER must be reachable from here AND
-     our ROUTER from there — test on BOTH machines.
-   - DNS failure — the hostname in `mesh_peer` does not resolve.
-
-   The running bot performs the same probe automatically at startup and
-   every 15 s while the peer is unseen, so the log (`mesh: no heartbeats
-   from peer — ...`) names the failure mode without any manual run.
-
-2. **Config cross-check** — A's `mesh_peer` must be B's `mesh_listen`
-   address and vice versa (`0.0.0.0` may appear in `mesh_listen`, never in
-   `mesh_peer`); `node_id` must be unique per machine (`alpha`/`beta`).
-   A heartbeat arriving with *our own* `node_id` is flagged as a config
-   error (duplicate ids or `mesh_peer` pointing back at ourselves).
-
-3. **Fence the account while you fix the network** — set `peer_id` on both
-   machines (A: `peer_id: beta`, B: `peer_id: alpha`).  The higher node then
-   never self-elects while `mesh_peer` is set, so a broken mesh degrades to
-   "the lower node serves the whole account" with no event-stream war.
-   Cost: while the mesh is down the higher node idles even if the lower
-   node is dead — acceptable while repairing, and the log says so
-   (`mesh: fenced ... staying follower`).
+Coaching (see `bot/src/classify.c`) is the same playful
+blunder/brilliance commentary as before; the settings now live in the
+GUI / `salmonnet.yml`.
 
 ## Engineering notes
 
-- **ZeroMQ protocol** (JSON over ROUTER/DEALER): `hb` heartbeats (first one
-  sent immediately at boot, then one every `hb_interval_ms` = 5 s with
-  load + capacity), `assign`/`ack`/`nack` for game partitioning, `bye` for
-  clean shutdown.  Leader election = lowest live `node_id`; 15 s peer
-  timeout triggers failover; the loser steps down on the next heartbeat.
-  With `salmon.peer_id` set, the higher node is *fenced*: it never
-  self-elects while the mesh is configured, so a dead mesh degrades to
-  "lowest node serves the whole account" instead of two nodes fighting
-  over the account's event stream.
-- **Mesh observability** (v2.0.2): a raw-TCP probe of `mesh_peer`
-  (no ZeroMQ involved) runs at startup, then every 15 s while the peer is
-  unseen, and the log states the exact failure mode — `REFUSED` (peer up,
-  wrong port / salmonbot not running there), `TIMED OUT` (firewall/NAT/
-  peer down), DNS failure, or `TCP OK but no heartbeat` (peer's outbound
-  to us blocked or wrong node_id — a heartbeat carrying our own node_id is
-  flagged loudly as a duplicate-config bug).  The 60 s status line reports
-  heartbeat/message counters.  `--mesh-probe` runs the same test from the
-  command line for deployment checks.
-- **Lichess wire format** matched to the official spec: the event stream
-  is `GET /api/stream/event` (v2.0.1 — the previously used
-  `/api/bot/account/stream` does not exist upstream and 404s), online-bot
-  matchmaking opponents come from `GET /api/bot/online` (NDJSON).  Game
-  stream moves are UCI with **king-to-rook castling** (e1h1) — accepted and
-  normalised to the engine's e1g1, and our castling POSTs fall back to
-  king-to-rook if lichess ever rejects e1g1.  NDJSON streams are long-lived
-  `curl -N` subprocesses that append the HTTP status as their final line
-  (via `-w`), so every reconnect logs *why* the stream died (401/403 =
-  token problem, 429 = rate limited → 120 s backoff, 0 = network); the
-  event stream also warns when it keeps dying within seconds, which is the
-  signature of a second instance fighting over the same account.  State is
-  re-derived from the authoritative full move list
-  on every event, so stream reconnects are crash-proof.  On startup and
-  every `checkin_period` the leader rescans `/api/account/playing` and
-  rejoins games neither node knows about (crash recovery).
-- **Online books** ride the same transport: `url_encode`d FENs, up to
-  `max_retries` attempts, per-game out-of-book counters, and wdl-driven
-  draw/resign verdicts identical to upstream's `get_online_egtb_move`.
-- **Safety nets**: engine death mid-search restarts the engine and retries
-  once; wedged search is `stop`ped and the game resigned if truly unusable;
-  draw offers are accepted only per `draw_or_resign`/`salmon` policy;
-  illegal-move POSTs never loop (state resyncs from the next gameState).
-- Not implemented (parsed but ignored): local syzygy/gaviota TBs (use
-  `online_egtb`), xboard/homemade engines, matchmaking `overrides`.
+- **ZeroMQ protocol** (JSON over ROUTER/DEALER; the routing id is the
+  worker's node id): `hello`/`welcome` (mutual sha256 authentication +
+  the config bundle), `hb` heartbeats (every `heartbeat_ms`, carrying
+  the worker's **live per-game statistics** for the GUI), `assign` /
+  `ack` / `nack` for game partitioning, `cfg` for runtime reconfig
+  pushes, `kick` / `bye` for lifecycle.  Workers whose heartbeat is
+  silent for `worker_timeout_ms` are treated as dead; the master
+  reassigns and plays their new games itself.
+- **Master restart** is crash-safe: workers keep playing the games they
+  already hold (they keep their lichess game streams open) and re-auth
+  with the restarted master; the master rescans `/api/account/playing`
+  and reassigns anything orphaned.
+- **Config at runtime**: the GUI edits the live `g_cfg`/`g_netcfg`
+  under their mutexes; *Apply* broadcasts a bundle that idle workers
+  take immediately and busy workers apply when their games finish.
+- **Online books** ride the same transport as before (chessdb.cn,
+  lichess cloud-eval, the opening explorer and lichess/chessdb online
+  tablebases), with URL-escaped FENs, per-game out-of-book counters
+  and wdl-driven draw/resign verdicts.
+- **Testing**: `mock/mock_lichess.py` is a mock lichess server
+  (python-chess) implementing the endpoints including chessdb.cn
+  `cdb.php`, tablebase, explorer and cloud-eval mocks.
+  `mock/e2e_test.sh` runs the complete system — master + worker +
+  a rogue worker with a wrong key (must be rejected), five games,
+  an unsupported-variant decline, a polyglot `.bin` move-1 hit,
+  chessdb book plies, an online-EGTB endgame, the chat command
+  script, injected blunders, PGN export and a worker-killing
+  failover.  From this directory:
 
-## Testing
+  ```
+  pip install python-chess
+  bash mock/e2e_test.sh
+  ```
 
-`mock/mock_lichess.py` is a mock Lichess server (python-chess) implementing
-the endpoints above **including chessdb.cn cdb.php, tablebase, explorer and
-cloud-eval mocks**, and `mock/e2e_test.sh` runs the complete system: two
-nodes, five games, an unsupported-variant decline, a polyglot `.bin`
-move-1 hit, chessdb book plies, an online-EGTB endgame, chat command
-script, injected blunders, PGN export and a node-killing failover.
-From this directory:
-
-```
-pip install python-chess
-bash mock/e2e_test.sh
-```
-
-Latest run: 102 bot moves with zero illegal moves, book sources verified
-(polyglot + chessdb + tablebase), all six chat commands answered,
-blunder/mistake annotations firing, 5 PGNs exported, alpha takes over
-after beta dies.  The online-book URLs were additionally verified live
-against chessdb.cn and tablebase.lichess.ovh.
+  Latest run: 94 bot moves with zero illegal moves, books verified
+  (polyglot + chessdb + tablebase), all six chat commands answered,
+  blunder/mistake annotations firing, 5 PGNs exported, and the master
+  takes over after the worker dies.
 
 ## Troubleshooting
 
-- **`curl: (3) URL rejected: No host part in the URL` +
-  `online book: HTTP 0 from /cdb.php...`** — a v2.0.2 defect: with a
-  `salmon:` section in config.yml, every string key it *omits* had its
-  compiled-in default erased (undefined `snprintf(dst, "%s", dst)`
-self-assignment in the config loader), so `chessdb_base` could end up
-  empty and the book URL became the host-less `/cdb.php`.  Fixed in
-  v2.0.3 (defaults are kept when keys are absent, explicitly-empty bases
-  are repaired to the production hosts with a WARN, malformed URLs are
-  refused before curl spawns, and curl no longer leaks `curl: (N)` lines
-  onto the console).  Run `./salmonbot --check-config -c config.yml` —
-  the `salmon endpoints:` lines must show real hosts; the startup log
-  prints `online books: chessdb=... tablebase=...` too.
-- **Event stream open/dropped loop** — the account has ONE event stream
-  per token; a second instance (or both mesh nodes thinking they are
-  leader) will fight over it.  Keep `salmon.peer_id` set on both
-  machines (the lower `node_id` fences leadership) and run
-  `./salmonbot --mesh-probe` on both to verify the mesh ports.
+- **`no network key: pass --key ...`** (worker) — the key is shown in
+  the master's GUI (Workers tab) or in `salmonnet.yml`; pass it with
+  `--key`, `--key-file`, `$SALMONBOT_KEY` or a `./salmonnet.key` file.
+- **Worker says "master refused us: bad key proof"** — wrong network
+  key.  If the key was regenerated in the GUI, existing workers must
+  be restarted with the new `--key`.
+- **Worker says "node_id not in the allowlist"** — add it from the
+  GUI's Workers tab (or empty the `workers:` list in salmonnet.yml for
+  open enrolment).
+- **`master failed authentication`** on a worker — something answered
+  on that port, but it did not prove possession of the key; check for
+  a second master / wrong address.
+- **Event stream open/dropped loop** — only the master opens the event
+  stream; make sure a single master uses the token (one stream per
+  account).  Workers never open one.
+- **GUI not appearing** — no X display or no FLTK: the master falls
+  back to headless with a notice; pass `--headless` to silence it.

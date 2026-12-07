@@ -209,13 +209,17 @@ def run_training(
     threads:   int,
     seed:      int,
     log_every: int,
-) -> tuple[list[float], list[float]]:
+    hard_negs: int = 1,
+    val_frac:  float = 0.05,
+) -> tuple[list[float], list[float], list[float]]:
     """
     Invoke the suptuna binary and stream its output.
 
-    Parses PROGRESS and EPOCH_DONE lines emitted by supervised_tune.c §10.
+    Parses PROGRESS, EPOCH_DONE and VAL lines emitted by supervised_tune.c.
 
-    Returns (step_losses, epoch_losses) — two lists suitable for plotting.
+    Returns (step_losses, epoch_losses, val_losses) — lists suitable for
+    plotting. val_losses is empty when the validation split is disabled
+    (--val-frac 0 or a tiny dataset).
     """
     cmd = [
         binary,
@@ -230,6 +234,8 @@ def run_training(
         "--threads",   str(threads),
         "--seed",      str(seed),
         "--log-every", str(log_every),
+        "--hard-negs", str(int(hard_negs)),
+        "--val-frac",  str(val_frac),
     ]
     if ckpt_in:
         cmd += ["--ckpt-in", ckpt_in]
@@ -239,6 +245,7 @@ def run_training(
 
     step_losses:  list[float] = []
     epoch_losses: list[float] = []
+    val_losses:   list[float] = []
 
     t_start = time.time()
 
@@ -286,6 +293,17 @@ def run_training(
                     flush=True,
                 )
 
+            # ── VAL epoch=E val_loss=F (held-out validation split) ──────
+            elif line.startswith("VAL"):
+                kv = _parse_kv(line)
+                ep        = int(kv.get("epoch", 0))
+                val_loss  = float(kv.get("val_loss", 0.0))
+                val_losses.append(val_loss)
+                print(
+                    f"  ✓ Epoch {ep:3d}  val_loss={val_loss:.6f}",
+                    flush=True,
+                )
+
             # ── DONE total_steps=N final_loss=F ─────────────────────────
             elif line.startswith("DONE"):
                 kv         = _parse_kv(line)
@@ -306,7 +324,7 @@ def run_training(
         if "proc" in dir() and proc.poll() is None:
             proc.terminate()
 
-    return step_losses, epoch_losses
+    return step_losses, epoch_losses, val_losses
 
 
 def _parse_kv(line: str) -> dict[str, str]:
@@ -326,6 +344,7 @@ def _parse_kv(line: str) -> dict[str, str]:
 def plot_losses(
     step_losses:  list[float],
     epoch_losses: list[float],
+    val_losses:   Optional[list[float]] = None,
     out_path:     str = "training_loss.png",
     log_every:    int = 50,
 ) -> None:
@@ -362,10 +381,16 @@ def plot_losses(
     ax = axes[1]
     if epoch_losses:
         ax.plot(range(1, len(epoch_losses) + 1), epoch_losses,
-                marker="o", markersize=4, linewidth=1.5, color="#27ae60")
+                marker="o", markersize=4, linewidth=1.5, color="#27ae60",
+                label="train")
+        if val_losses:
+            ax.plot(range(1, len(val_losses) + 1), val_losses,
+                    marker="s", markersize=4, linewidth=1.5, color="#8e44ad",
+                    label="validation")
+            ax.legend(fontsize=8)
         ax.set_xlabel("Epoch")
         ax.set_ylabel("Mean loss")
-        ax.set_title("Per-epoch average loss")
+        ax.set_title("Per-epoch loss (train vs validation)")
         ax.grid(True, alpha=0.3)
     else:
         ax.text(0.5, 0.5, "No epoch data", ha="center", va="center",
@@ -538,6 +563,10 @@ def build_parser() -> argparse.ArgumentParser:
                     help="Gradient computation threads (default: 1)")
     hp.add_argument("--seed",      type=int,   default=42,
                     help="PRNG seed (default: 42)")
+    hp.add_argument("--hard-negs", type=int,   default=1,
+                    help="train against the hardest negatives (1/0) [1]")
+    hp.add_argument("--val-frac",  type=float, default=0.05,
+                    help="held-out validation fraction [0.05]")
     hp.add_argument("--log-every", type=int,   default=50,
                     help="Print a PROGRESS line every N steps (default: 50)")
 
@@ -616,7 +645,7 @@ def main() -> None:
 
     # ── Train ─────────────────────────────────────────────────────────────
     print("\n[Step 4/5] Starting training …", file=sys.stderr)
-    step_losses, epoch_losses = run_training(
+    step_losses, epoch_losses, val_losses = run_training(
         binary    = binary,
         csv_path  = args.csv,
         ckpt_in   = args.ckpt_in,
@@ -630,6 +659,8 @@ def main() -> None:
         threads   = args.threads,
         seed      = args.seed,
         log_every = args.log_every,
+        hard_negs = args.hard_negs,
+        val_frac  = args.val_frac,
     )
 
     # ── Post-training accuracy benchmark ──────────────────────────────────
@@ -654,7 +685,7 @@ def main() -> None:
     # ── Loss plot ──────────────────────────────────────────────────────────
     if args.plot:
         if HAS_MATPLOTLIB:
-            plot_losses(step_losses, epoch_losses,
+            plot_losses(step_losses, epoch_losses, val_losses,
                         out_path=args.plot_out,
                         log_every=args.log_every)
         else:

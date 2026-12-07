@@ -166,17 +166,15 @@ static float nnue_forward_train(const NNUENet *net, const Board *b,
     c->n_stm = nnue_get_features(b, c->stm,     c->stm_feats);
     c->n_opp = nnue_get_features(b, c->stm ^ 1, c->opp_feats);
 
-    /* Feature transformer — sparse accumulation */
+    /* Feature transformer — sparse accumulation.
+     * nnue_ft_add_row is AVX2-vectorised (8-wide) — the scalar loop it
+     * replaces was the largest non-BLAS cost in this forward pass. */
     memcpy(c->pre_stm, net->ft_bias, NNUE_L1 * sizeof(float));
     memcpy(c->pre_opp, net->ft_bias, NNUE_L1 * sizeof(float));
-    for (int i = 0; i < c->n_stm; i++) {
-        const float *row = net->ft_weight[c->stm_feats[i]];
-        for (int k = 0; k < NNUE_L1; k++) c->pre_stm[k] += row[k];
-    }
-    for (int i = 0; i < c->n_opp; i++) {
-        const float *row = net->ft_weight[c->opp_feats[i]];
-        for (int k = 0; k < NNUE_L1; k++) c->pre_opp[k] += row[k];
-    }
+    for (int i = 0; i < c->n_stm; i++)
+        nnue_ft_add_row(c->pre_stm, net->ft_weight[c->stm_feats[i]]);
+    for (int i = 0; i < c->n_opp; i++)
+        nnue_ft_add_row(c->pre_opp, net->ft_weight[c->opp_feats[i]]);
 
     /* SCReLU + concatenate → x */
     for (int k = 0; k < NNUE_L1; k++) {
@@ -710,8 +708,25 @@ void free_dataset(PosDataset *ds) {
     free(ds);
 }
 
+/*
+ * Self-play evaluation: uses the thread-local incremental NNUE accumulator
+ * stack (maintained by make_move/unmake_move once nnue_acc_reset() has been
+ * called) and falls back to a full non-incremental evaluation only when the
+ * stack is unavailable or out of sync (e.g. game ply beyond MAX_PLY).
+ *
+ * The previous code called nnue_eval() — a full ~30-row × 1024-add feature
+ * transformer refresh on EVERY node — even though make_move already
+ * maintains the incremental accumulator. With the accumulator in use the
+ * per-node eval cost drops to the L1 matmul only, roughly halving the cost
+ * of self-play data generation.
+ */
+static inline int tune_eval(const Board *b) {
+    int v = nnue_eval_positional(b);
+    return v != 0 ? v : nnue_eval(g_nnue, b);
+}
+
 static int qsearch_nnue(Board *b, int alpha, int beta, int depth) {
-    int stand_pat = nnue_eval(g_nnue, b);
+    int stand_pat = tune_eval(b);
     if (stand_pat >= beta) return beta;
     if (stand_pat > alpha) alpha = stand_pat;
     if (depth <= 0)        return alpha;
@@ -721,14 +736,43 @@ static int qsearch_nnue(Board *b, int alpha, int beta, int depth) {
 
     for (int i = 0; i < ml.count; i++) {
         Move m = ml.moves[i];
-        if (!is_legal(b, m)) continue;
+        /* Perft-style legality: make the move, then test whether the side
+         * that just moved left its king attacked. Saves the redundant
+         * is_legal() make+unmake that ran before the real make_move. */
         make_move(b, m);
+        Color mover = b->side ^ 1;
+        if (is_square_attacked(b, (Square)bb_lsb(b->pieces[mover][KING]), b->side)) {
+            unmake_move(b);
+            continue;
+        }
         int score = -qsearch_nnue(b, -beta, -alpha, depth - 1);
         unmake_move(b);
         if (score >= beta) return beta;
         if (score > alpha) alpha = score;
     }
     return alpha;
+}
+
+/* MVV-LVA ordering score for self-play move ordering. */
+static int tune_score_move(const Board *b, Move m) {
+    if (MOVE_IS_CAP(m) || MOVE_TYPE(m) == MT_EP) {
+        int victim   = (MOVE_TYPE(m) == MT_EP) ? (int)PAWN
+                      : (int)piece_type(b->mailbox[MOVE_TO(m)]);
+        int attacker = (int)piece_type(b->mailbox[MOVE_FROM(m)]);
+        return 100000 + victim * 16 - attacker;
+    }
+    if (MOVE_IS_PROMO(m)) return 90000;
+    return 0;
+}
+
+/* Partial selection sort: bring the highest-scored move to position [idx]. */
+static Move tune_pick(Move *moves, int *scores, int count, int idx) {
+    int best = idx;
+    for (int i = idx + 1; i < count; i++)
+        if (scores[i] > scores[best]) best = i;
+    Move tm = moves[idx]; moves[idx] = moves[best]; moves[best] = tm;
+    int  ts = scores[idx]; scores[idx] = scores[best]; scores[best] = ts;
+    return moves[idx];
 }
 
 static int alphabeta_nnue(Board *b, int depth, int alpha, int beta,
@@ -738,21 +782,32 @@ static int alphabeta_nnue(Board *b, int depth, int alpha, int beta,
     MoveList ml;
     gen_moves(b, &ml);
 
-    /* Capture-first move ordering */
+    /* MVV-LVA move ordering: captures and promotions are tried first,
+     * most-valuable victim before least-valuable attacker. Better move
+     * ordering tightens the alpha-beta window faster, so the same depth
+     * costs fewer nodes — higher-quality search scores for the WDL
+     * training targets at the same self-play budget. (The previous
+     * "capture-first" swap only moved SOME capture to the front and left
+     * the rest in generation order.) */
+    int scores[MAX_MOVES];
     for (int i = 0; i < ml.count; i++)
-        if (MOVE_IS_CAP(ml.moves[i])) {
-            Move t = ml.moves[0]; ml.moves[0] = ml.moves[i]; ml.moves[i] = t;
-        }
+        scores[i] = tune_score_move(b, ml.moves[i]);
 
     int  best_score = -INF;
     Move local_best = NULL_MOVE;
     int  legal      = 0;
 
     for (int i = 0; i < ml.count; i++) {
-        Move m = ml.moves[i];
-        if (!is_legal(b, m)) continue;
-        legal++;
+        Move m = tune_pick(ml.moves, scores, ml.count, i);
+
+        /* Perft-style legality (see qsearch_nnue). */
         make_move(b, m);
+        Color mover = b->side ^ 1;
+        if (is_square_attacked(b, (Square)bb_lsb(b->pieces[mover][KING]), b->side)) {
+            unmake_move(b);
+            continue;
+        }
+        legal++;
         int score = -alphabeta_nnue(b, depth - 1, -beta, -alpha, NULL);
         unmake_move(b);
         if (score > best_score) { best_score = score; local_best = m; }
@@ -762,6 +817,76 @@ static int alphabeta_nnue(Board *b, int depth, int alpha, int beta,
 
     if (legal == 0) return in_check(b) ? -INF : 0;
     if (best_move) *best_move = local_best;
+    return best_score;
+}
+
+/*
+ * Root search with move sampling for exploration.
+ *
+ * Searches every LEGAL root move with a full window so each move's exact
+ * score is known, then:
+ *   • temperature <= 0 : play the best move (classic argmax), or
+ *   • temperature  > 0 : sample from softmax(score / temperature).
+ *
+ * Softmax exploration replaces "always play the argmax" — self-play games
+ * used to collapse into near-identical move sequences, which biases the
+ * dataset toward a narrow slice of the position space. Sampling near-best
+ * moves keeps games strong while generating far more diverse training
+ * positions. The stored label is always the BEST root score (the position's
+ * evaluation), never the sampled move's score, so target quality is
+ * unaffected.
+ *
+ * Returns the best-move score; sets *chosen to the move to play.
+ */
+static int root_search_sampled(Board *b, int depth, double temperature,
+                                unsigned int *seed, Move *chosen) {
+    MoveList ml;
+    gen_moves(b, &ml);
+
+    Move moves[MAX_MOVES];
+    int  scores[MAX_MOVES];
+    int  n = 0;
+
+    int best_score = -INF;
+    Move best_move = NULL_MOVE;
+
+    for (int i = 0; i < ml.count; i++) {
+        Move m = ml.moves[i];
+        make_move(b, m);
+        Color mover = b->side ^ 1;
+        if (is_square_attacked(b, (Square)bb_lsb(b->pieces[mover][KING]), b->side)) {
+            unmake_move(b);
+            continue;
+        }
+        int s = -alphabeta_nnue(b, depth - 1, -INF, INF, NULL);
+        unmake_move(b);
+        moves[n]   = m;
+        scores[n]  = s;
+        if (s > best_score) { best_score = s; best_move = m; }
+        n++;
+    }
+
+    if (n == 0) { *chosen = NULL_MOVE; return best_score; }
+    if (temperature <= 0.0 || n == 1) {
+        *chosen = best_move;
+        return best_score;
+    }
+
+    /* Softmax over (score - best) / temperature. The numerator is ≤ 0,
+     * so exp() never overflows. temperature is in centipawns. */
+    double w[MAX_MOVES], tot = 0.0;
+    for (int i = 0; i < n; i++) {
+        w[i] = exp(((double)scores[i] - best_score) / temperature);
+        tot += w[i];
+    }
+    double r = (double)(tune_rand(seed) % 1000000u) / 999999.0 * tot;
+    double cum = 0.0;
+    Move pick = best_move;
+    for (int i = 0; i < n; i++) {
+        cum += w[i];
+        if (r <= cum) { pick = moves[i]; break; }
+    }
+    *chosen = pick;
     return best_score;
 }
 
@@ -791,16 +916,26 @@ static int position_is_quiet(const Board *b, int eval_white_cp) {
  *     addition to the game result, enabling true WDL mixing at training time.
  *   • position_is_quiet() filters positions in check or with extreme evals.
  *   • history_scores[] is allocated alongside history[] to track per-ply evals.
+ *   • temperature > 0: root moves are sampled from a softmax over exact
+ *     root scores (exploration for dataset diversity).
+ *   • nnue_acc_reset() is called at game start so make_move maintains the
+ *     thread-local incremental NNUE accumulator during the game/search —
+ *     tune_eval() then skips the full feature-transformer refresh.
  */
-static void play_game(PosDataset *ds, int search_depth, unsigned int *seed) {
+static void play_game(PosDataset *ds, int search_depth, double temperature,
+                      unsigned int *seed) {
 #define MAX_GAME_PLY 500
     Board b;
     board_start_pos(&b);
+
+    /* Turn on incremental accumulator maintenance for this game/thread. */
+    nnue_acc_reset(&b);
 
     Board *history        = malloc(MAX_GAME_PLY * sizeof(Board));
     int   *history_scores = malloc(MAX_GAME_PLY * sizeof(int));
     if (!history || !history_scores) {
         free(history); free(history_scores);
+        nnue_acc_deactivate();
         return;
     }
     int ply = 0;
@@ -819,7 +954,8 @@ static void play_game(PosDataset *ds, int search_depth, unsigned int *seed) {
     double result = 0.5;
     while (ply < MAX_GAME_PLY) {
         Move best  = NULL_MOVE;
-        int  score = alphabeta_nnue(&b, search_depth, -INF, INF, &best);
+        int  score = root_search_sampled(&b, search_depth, temperature,
+                                         seed, &best);
 
         if (best == NULL_MOVE) {
             result = in_check(&b) ? ((b.side == WHITE) ? 0.0 : 1.0) : 0.5;
@@ -854,6 +990,9 @@ static void play_game(PosDataset *ds, int search_depth, unsigned int *seed) {
 cleanup:
     free(history);
     free(history_scores);
+    /* Stop maintaining the accumulator stack between games (the next
+     * play_game re-syncs it with nnue_acc_reset). */
+    nnue_acc_deactivate();
 #undef MAX_GAME_PLY
 }
 
@@ -862,6 +1001,7 @@ cleanup:
 typedef struct {
     int          num_games;
     int          depth;
+    double       temperature;
     unsigned int seed;
     PosDataset  *out_ds;
 } SelfPlayCtx;
@@ -870,22 +1010,26 @@ static void *self_play_thread_fn(void *arg) {
     SelfPlayCtx *ctx = (SelfPlayCtx *)arg;
     ctx->out_ds = create_dataset();
     for (int i = 0; i < ctx->num_games; i++)
-        play_game(ctx->out_ds, ctx->depth, &ctx->seed);
+        play_game(ctx->out_ds, ctx->depth, ctx->temperature, &ctx->seed);
     return NULL;
 }
 
-void self_play_worker(int num_games, int depth, PosDataset *ds) {
+/* Self-play with softmax-exploration temperature (centipawns).
+ * temperature <= 0 → argmax root moves (original behaviour). */
+void self_play_worker_t(int num_games, int depth, double temperature,
+                        PosDataset *ds) {
     int nt = g_num_threads;
     if (nt < 1) nt = 1;
     if (nt > num_games) nt = num_games;
 
-    printf("[Self-play] %d games at depth %d across %d thread(s)...\n",
-           num_games, depth, nt);
+    printf("[Self-play] %d games at depth %d across %d thread(s) "
+           "(temperature %.1f cp)…\n",
+           num_games, depth, nt, temperature);
 
     if (nt == 1) {
         unsigned int seed = (unsigned int)time(NULL);
         for (int i = 0; i < num_games; i++) {
-            play_game(ds, depth, &seed);
+            play_game(ds, depth, temperature, &seed);
             if ((i + 1) % 50 == 0)
                 printf("  played %d games (%d positions)\n", i+1, ds->count);
         }
@@ -901,10 +1045,11 @@ void self_play_worker(int num_games, int depth, PosDataset *ds) {
 
     int base = num_games / nt, extra = num_games % nt;
     for (int t = 0; t < nt; t++) {
-        ctxs[t].num_games = base + (t < extra ? 1 : 0);
-        ctxs[t].depth     = depth;
-        ctxs[t].seed      = (unsigned int)(time(NULL) ^ (t * 2654435761u));
-        ctxs[t].out_ds    = NULL;
+        ctxs[t].num_games  = base + (t < extra ? 1 : 0);
+        ctxs[t].depth      = depth;
+        ctxs[t].temperature = temperature;
+        ctxs[t].seed       = (unsigned int)(time(NULL) ^ (t * 2654435761u));
+        ctxs[t].out_ds     = NULL;
         pthread_create(&threads[t], &attr, self_play_thread_fn, &ctxs[t]);
     }
     pthread_attr_destroy(&attr);
@@ -924,6 +1069,11 @@ void self_play_worker(int num_games, int depth, PosDataset *ds) {
     }
 
     printf("[Self-play] Done — %d positions from %d threads.\n", ds->count, nt);
+}
+
+/* Legacy 3-argument interface kept for dist_tune.c — argmax moves. */
+void self_play_worker(int num_games, int depth, PosDataset *ds) {
+    self_play_worker_t(num_games, depth, 0.0, ds);
 }
 
 /* ════════════════════════════════════════════════════════════════════════
@@ -949,7 +1099,7 @@ void self_play_worker(int num_games, int depth, PosDataset *ds) {
  */
 void tune_self_play_loop(int iterations, int games_per_iter, int search_depth,
                          int num_threads, int batch_size, float lr_max,
-                         int train_epochs) {
+                         int train_epochs, double temperature) {
     if (num_threads < 1)                num_threads = 1;
     if (num_threads > MAX_TUNE_THREADS) num_threads = MAX_TUNE_THREADS;
     g_num_threads = num_threads;
@@ -964,6 +1114,9 @@ void tune_self_play_loop(int iterations, int games_per_iter, int search_depth,
            "replay_cap=%d\n",
            (double)WDL_LAMBDA, (double)GRAD_CLIP_NORM,
            FILTER_EVAL_CP, REPLAY_BUFFER_CAP);
+    printf("[Tuner] Self-play exploration temperature: %.1f cp %s\n",
+           temperature,
+           temperature > 0.0 ? "(softmax root sampling)" : "(argmax)");
 
     /* Load or randomly initialise the network */
     if (nnue_load(g_nnue, "nnue_checkpoint.bin") != 0) {
@@ -1006,7 +1159,7 @@ void tune_self_play_loop(int iterations, int games_per_iter, int search_depth,
 
         /* ── Step 1: Self-play ──────────────────────────────────────── */
         PosDataset *ds = create_dataset();
-        self_play_worker(games_per_iter, search_depth, ds);
+        self_play_worker_t(games_per_iter, search_depth, temperature, ds);
 
         if (ds->count == 0) {
             printf("[Tuner] Warning: empty dataset; skipping this iteration.\n");
@@ -1073,8 +1226,12 @@ int main(int argc, char **argv) {
      * Increase if the buffer fills slowly in the first few iterations.
      */
     int   train_epochs   = 10;
+    /* Root-move softmax temperature (centipawns) for self-play exploration.
+     * 30 cp ≈ 66% argmax / 34% near-best mix at typical 1-pawn spread.
+     * 0 disables sampling and plays pure argmax. */
+    double temperature   = 30.0;
 
-    /* Optional positional args: threads games_per_iter iters depth batch epochs lr */
+    /* Optional positional args: threads games_per_iter iters depth batch epochs lr temperature */
     if (argc > 1) num_threads    = atoi(argv[1]);
     if (argc > 2) games_per_iter = atoi(argv[2]);
     if (argc > 3) iterations     = atoi(argv[3]);
@@ -1082,17 +1239,19 @@ int main(int argc, char **argv) {
     if (argc > 5) batch_size     = atoi(argv[5]);
     if (argc > 6) train_epochs   = atoi(argv[6]);
     if (argc > 7) lr             = (float)atof(argv[7]);
+    if (argc > 8) temperature    = atof(argv[8]);
 
     printf("NNUE Self-Play RL Tuner — AlphaZero-style (HalfKAv2_hm)\n");
     printf("  Architecture: %d → %d → %d → %d → 1  (%d params)\n",
            NNUE_FT_IN, NNUE_L1, NNUE_L2, NNUE_L3, NNUE_TOTAL_PARAMS);
     printf("  Activation: SCReLU  |  Output scale: %d\n", NNUE_OUTPUT_SCALE);
-    printf("  iters=%d  games/iter=%d  depth=%d  threads=%d\n",
-           iterations, games_per_iter, search_depth, num_threads);
+    printf("  iters=%d  games/iter=%d  depth=%d  threads=%d  temperature=%.1f\n",
+           iterations, games_per_iter, search_depth, num_threads, temperature);
     printf("  Dense layers via OpenBLAS cblas_sgemv / cblas_sger\n");
 
     tune_self_play_loop(iterations, games_per_iter, search_depth,
-                        num_threads, batch_size, lr, train_epochs);
+                        num_threads, batch_size, lr, train_epochs,
+                        temperature);
 
     nnue_free(g_nnue);
     g_nnue = NULL;

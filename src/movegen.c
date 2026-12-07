@@ -78,28 +78,67 @@ static void gen_pawn_moves(const Board *b, MoveList *ml, bool captures_only) {
         }
     }
 
-    /* Captures (including promotion-captures and en-passant) */
-    while (pawns) {
-        int from = bb_pop(&pawns);
-        Bitboard atk = PAWN_ATTACKS[us][from] & enemies;
+    /* ── Captures (including promotion-captures and en-passant) ──
+     *
+     * Set-wise generation: the two attack directions are computed with a
+     * single shift each over the whole pawn set, then intersected with the
+     * enemy occupancy. This replaces the old per-pawn loop (bb_pop per
+     * pawn + two PAWN_ATTACKS table lookups per pawn) with two shifts and
+     * a handful of ANDs for the entire army.
+     *
+     *   White:  east (+9) guarded by ~FILE_H,  west (+7) guarded by ~FILE_A
+     *   Black:  east (−7) guarded by ~FILE_H,  west (−9) guarded by ~FILE_A
+     *
+     * "from" is recovered from "to" with the matching per-direction delta.
+     */
+    {
+        Bitboard promo_rank = (us == WHITE) ? RANK_BB[7] : RANK_BB[0];
+        int east_delta = (us == WHITE) ? 9 : -7;  /* from + delta = to */
+        int west_delta = (us == WHITE) ? 7 : -9;
 
-        /* Promotion captures */
-        Bitboard promo_cap = atk & ((us == WHITE) ? RANK_BB[7] : RANK_BB[0]);
-        Bitboard normal_cap = atk & ~promo_cap;
-
-        while (normal_cap) {
-            int to = bb_pop(&normal_cap);
-            add_move(ml, MAKE_MOVE((Square)from, (Square)to, MT_CAPTURE));
+        Bitboard cap_e, cap_w;
+        if (us == WHITE) {
+            cap_e = (pawns & ~FILE_BB[7]) << 9;   /* toward file H */
+            cap_w = (pawns & ~FILE_BB[0]) << 7;    /* toward file A */
+        } else {
+            cap_e = (pawns & ~FILE_BB[7]) >> 7;    /* toward file H */
+            cap_w = (pawns & ~FILE_BB[0]) >> 9;    /* toward file A */
         }
-        while (promo_cap) {
-            int to = bb_pop(&promo_cap);
-            add_promo_moves(ml, (Square)from, (Square)to, true);
+        cap_e &= enemies;
+        cap_w &= enemies;
+
+        /* Split each direction into normal captures and promotion captures */
+        {
+            Bitboard promo_e = cap_e & promo_rank, norm_e = cap_e & ~promo_rank;
+            Bitboard promo_w = cap_w & promo_rank, norm_w = cap_w & ~promo_rank;
+
+            while (norm_e) {
+                int to = bb_pop(&norm_e);
+                add_move(ml, MAKE_MOVE((Square)(to - east_delta), (Square)to, MT_CAPTURE));
+            }
+            while (norm_w) {
+                int to = bb_pop(&norm_w);
+                add_move(ml, MAKE_MOVE((Square)(to - west_delta), (Square)to, MT_CAPTURE));
+            }
+            while (promo_e) {
+                int to = bb_pop(&promo_e);
+                add_promo_moves(ml, (Square)(to - east_delta), (Square)to, true);
+            }
+            while (promo_w) {
+                int to = bb_pop(&promo_w);
+                add_promo_moves(ml, (Square)(to - west_delta), (Square)to, true);
+            }
         }
 
-        /* En-passant */
-        if (b->ep_sq != NO_SQ &&
-            (PAWN_ATTACKS[us][from] & SQUARE_BB[b->ep_sq])) {
-            add_move(ml, MAKE_MOVE((Square)from, (Square)b->ep_sq, MT_EP));
+        /* En-passant, set-wise: PAWN_ATTACKS[them][ep_sq] is exactly the set
+         * of squares from which a pawn of ours attacks the EP target, so
+         * intersecting with our pawns yields all EP capturers directly. */
+        if (b->ep_sq != NO_SQ) {
+            Bitboard ep_from = PAWN_ATTACKS[them][b->ep_sq] & pawns;
+            while (ep_from) {
+                int from = bb_pop(&ep_from);
+                add_move(ml, MAKE_MOVE((Square)from, (Square)b->ep_sq, MT_EP));
+            }
         }
     }
 }

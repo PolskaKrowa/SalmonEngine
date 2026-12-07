@@ -118,6 +118,12 @@ void          replay_push(ReplayBuffer *rb, const TunePos *pos);
 /* Self-play */
 void self_play_worker(int num_games, int depth, PosDataset *ds);
 
+/* Self-play with root-move softmax sampling for exploration.
+ * temperature is in centipawns; <= 0 selects argmax (equivalent to
+ * self_play_worker). Exported so the distributed tuner can use it too. */
+void self_play_worker_t(int num_games, int depth, double temperature,
+                        PosDataset *ds);
+
 /* Training */
 void train_on_dataset(NNUENet *net, ReplayBuffer *rb,
                       int max_epochs, int batch_size,

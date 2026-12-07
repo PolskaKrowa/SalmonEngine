@@ -229,6 +229,17 @@ int nnue_save(const NNUENet *net, const char *path);
 int nnue_load(NNUENet *net, const char *path);
 
 /*
+ * Add one feature-transformer row (1024 floats) into a float accumulator
+ * half. AVX2-vectorised when the build enables it; scalar otherwise.
+ * Exported so the trainers (tune.c / supervised_tune.c) can use the same
+ * vectorised inner loop for their sparse-FT forward passes.
+ *
+ *   acc : destination accumulator half (length NNUE_L1)
+ *   row : one row of ft_weight (length NNUE_L1)
+ */
+void nnue_ft_add_row(float *acc, const float *row);
+
+/*
  * Fully recompute both accumulator halves for position b.
  * Also caches king squares in acc->king_sq[].
  * Call when switching to a position with no prior accumulated history,

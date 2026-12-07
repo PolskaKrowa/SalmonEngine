@@ -107,28 +107,52 @@ int nnue_get_features(const Board *b, int perspective, int *features) {
     return n;
 }
 
+/* ── SIMD feature-row accumulation helper ───────────────────────── */
+/*
+ * Add one feature-transformer row (1024 floats) into an accumulator half.
+ * AVX2-vectorised when available (8-wide); plain scalar loop otherwise.
+ * Shared by the refresh paths here and by the trainers' forward passes
+ * (exported via nnue.h) so the sparse-FT cost is vectorised everywhere.
+ */
+void nnue_ft_add_row(float *acc, const float *row) {
+#if NNUE_USE_AVX2
+    for (int k = 0; k < NNUE_L1; k += 8) {
+        __m256 a = _mm256_loadu_ps(&acc[k]);
+        __m256 r = _mm256_loadu_ps(&row[k]);
+        _mm256_storeu_ps(&acc[k], _mm256_add_ps(a, r));
+    }
+#else
+    for (int k = 0; k < NNUE_L1; k++)
+        acc[k] += row[k];
+#endif
+}
+
 /* ── Accumulator refresh ─────────────────────────────────────────── */
+
+/* Fully recompute ONE perspective's accumulator half from the board.
+ * Vectorised via nnue_ft_add_row (~8× faster than the scalar loop it
+ * replaced). Also caches the perspective's king square. */
+static void refresh_pov(const NNUENet *net, const Board *b, NNUEAccum *acc,
+                         int pov) {
+    acc->king_sq[pov] = king_square(b, pov);
+
+    /* Initialise from bias vector */
+    memcpy(acc->acc[pov], net->ft_bias, NNUE_L1 * sizeof(float));
+
+    /* Sum in the FT row for each active feature */
+    int features[32];
+    int n = nnue_get_features(b, pov, features);
+    for (int i = 0; i < n; i++)
+        nnue_ft_add_row(acc->acc[pov], net->ft_weight[features[i]]);
+    acc->dirty[pov] = false;
+}
+
 void nnue_accum_refresh(const NNUENet *net, const Board *b, NNUEAccum *acc) {
     if (!net || !b || !acc)
         return;
 
-    for (int pov = 0; pov < 2; pov++) {
-        int ksq = king_square(b, pov);
-        acc->king_sq[pov] = ksq;
-
-        /* Initialise from bias vector */
-        memcpy(acc->acc[pov], net->ft_bias, NNUE_L1 * sizeof(float));
-
-        /* Sum in the FT row for each active feature */
-        int features[32];
-        int n = nnue_get_features(b, pov, features);
-        for (int i = 0; i < n; i++) {
-            const float *row = net->ft_weight[features[i]];
-            for (int k = 0; k < NNUE_L1; k++)
-                acc->acc[pov][k] += row[k];
-        }
-        acc->dirty[pov] = false;
-    }
+    refresh_pov(net, b, acc, 0);
+    refresh_pov(net, b, acc, 1);
 }
 
 /* ── Incremental accumulator update ─────────────────────────────── */
@@ -487,13 +511,22 @@ void nnue_acc_reset(const Board *b) {
     if (!g_nnue) return;
     nnue_acc_ensure_allocated();
     if (!g_acc_stack) return;
+    g_acc_active = true;
+    /* Guard: if the search root is already deeper than the accumulator
+     * stack (b->ply counts the game history plies plus search plies),
+     * leave the stack out of sync (g_acc_ply = -1). nnue_eval_positional
+     * detects the mismatch and falls back to a full non-incremental
+     * evaluation — previously this indexed out of bounds. */
+    if (b->ply > MAX_PLY) {
+        g_acc_ply = -1;
+        return;
+    }
+    g_acc_ply = b->ply;
     /* Refresh the accumulator for the current position from scratch.
      * The search starts here; subsequent make_move calls will maintain
      * acc_stack[ply+1..] incrementally. Also flips g_acc_active on so that
      * make_move/unmake_move start maintaining the stack (skipped during
      * perft, tuner setup, etc.). */
-    g_acc_ply = b->ply;
-    g_acc_active = true;
     nnue_accum_refresh(g_nnue, b, &g_acc_stack[b->ply]);
 }
 
@@ -506,12 +539,15 @@ void nnue_acc_deactivate(void) {
 
 int nnue_eval_positional(const Board *b) {
     if (!g_nnue || !g_acc_stack) return 0;
-    /* Defensive: if acc_ply drifted out of sync (e.g., evaluate called
-     * outside the search), fall back to a full refresh. */
-    if (b->ply != g_acc_ply || b->ply > MAX_PLY) {
-        nnue_accum_refresh(g_nnue, b, &g_acc_stack[b->ply < MAX_PLY ? b->ply : MAX_PLY]);
-        g_acc_ply = b->ply;
-    }
+    /* Defensive: if the incremental stack is out of sync (evaluate called
+     * outside the search, or the root ply exceeds the stack depth), fall
+     * back to a full non-incremental evaluation. The previous version
+     * re-synced by refreshing g_acc_stack[b->ply] — which read/wrote out
+     * of bounds whenever b->ply > MAX_PLY (long UCI games: game plies +
+     * search plies can exceed 256). nnue_eval() refreshes a local
+     * accumulator and is always safe. */
+    if (b->ply > MAX_PLY || b->ply != g_acc_ply)
+        return nnue_eval(g_nnue, b);
     return nnue_eval_from_accum(g_nnue, &g_acc_stack[b->ply], b->side);
 }
 
@@ -558,32 +594,34 @@ void nnue_acc_make_move(const Board *b, Move m, Color mover) {
     /* King move? (Including castling, which is a king move + rook move.) */
     bool king_moved = (orig_pt == KING);
 
-    /* Captured piece (if any). For EP, it's a pawn at a different square. */
+    /* Captured piece (if any). For EP, it's a pawn at a different square.
+     *
+     * Non-EP captures: the victim's type is gone from the board post-move,
+     * but make_move() saved it in the UndoInfo stack entry it just wrote
+     * (b->history[b->hist_idx - 1].captured) — this function runs at the
+     * very end of make_move, after b->hist_idx was incremented, so the
+     * entry is directly readable from the board. This recovers the victim
+     * type for MT_CAPTURE and promo-captures, letting captures stay on the
+     * cheap incremental path.
+     *
+     * Before this fix, every plain capture signalled "unknown victim" and
+     * fell back to a FULL refresh of BOTH perspectives (~32 rows × 1024
+     * adds each) — and quiescence search is captures-only, so the fallback
+     * dominated eval cost. The incremental delta for a capture is just one
+     * extra removed feature.
+     */
     bool is_capture = (mt == MT_CAPTURE || mt >= MT_N_PROMO_CAP || mt == MT_EP);
     PieceType captured_pt = NO_PIECE_TYPE;  /* sentinel */
     Square    captured_sq = NO_SQ;
     if (mt == MT_EP) {
         captured_pt = PAWN;
         captured_sq = (mover == WHITE) ? (Square)(to - 8) : (Square)(to + 8);
-    } else if (is_capture) {
-        /* Captured piece was at `to` before the move; its type is gone from
-         * the board now. We can recover it from the move encoding if it's
-         * a promo-cap (no — promo-cap doesn't encode victim), so we have
-         * to rely on the fact that all captures except EP are at `to`.
-         * The piece type is whatever was there before — we don't have it.
-         * Walk back via UndoInfo? Too coupled. Use a simpler recovery:
-         * for non-EP captures, the victim's color is `them` and its type
-         * is whatever the mover captured. We can store this in UndoInfo
-         * (already there as `u->captured`), but we don't have access here.
-         *
-         * Simpler: look at the move type. MT_CAPTURE = plain capture.
-         * We don't know the victim type without reading the undo log.
-         * For now, do a full refresh of BOTH perspectives whenever a
-         * capture happens — captures are rarer than quiet moves and the
-         * extra refresh cost is acceptable. (Future: read UndoInfo.)
-         */
-        captured_pt = NO_PIECE_TYPE;  /* unknown — signal full refresh */
-        captured_sq = to;
+    } else if (is_capture && b->hist_idx > 0) {
+        Piece cap = b->history[b->hist_idx - 1].captured;
+        if (cap != NO_PIECE) {
+            captured_pt = piece_type(cap);
+            captured_sq = to;
+        }
     }
 
     /* For each perspective, compute add/rem feature lists. */
@@ -593,17 +631,8 @@ void nnue_acc_make_move(const Board *b, Move m, Color mover) {
         /* If this pov's own king moved (i.e., pov == mover and king_moved),
          * the entire perspective's accumulator is invalid. Full refresh. */
         if (pov == mover && king_moved) {
-            /* Refresh only this pov's half from scratch. */
-            int ksq = king_square(b, pov);
-            child->king_sq[pov] = ksq;
-            memcpy(child->acc[pov], g_nnue->ft_bias, NNUE_L1 * sizeof(float));
-            int features[32];
-            int n = nnue_get_features(b, pov, features);
-            for (int i = 0; i < n; i++) {
-                const float *row = g_nnue->ft_weight[features[i]];
-                for (int k = 0; k < NNUE_L1; k++) child->acc[pov][k] += row[k];
-            }
-            child->dirty[pov] = false;
+            /* Refresh only this pov's half from scratch (vectorised). */
+            refresh_pov(g_nnue, b, child, pov);
             continue;
         }
 
@@ -626,20 +655,6 @@ void nnue_acc_make_move(const Board *b, Move m, Color mover) {
         /* Captured piece (if any) is removed. */
         if (is_capture && captured_pt != NO_PIECE_TYPE) {
             rem_feats[n_rem++] = feat_idx(pov, king_sq, them, captured_pt, captured_sq);
-        } else if (is_capture && captured_pt == NO_PIECE_TYPE) {
-            /* Unknown victim type (plain capture) — fall back to full refresh
-             * for this perspective. Rare enough that the cost is acceptable. */
-            int ksq = king_square(b, pov);
-            child->king_sq[pov] = ksq;
-            memcpy(child->acc[pov], g_nnue->ft_bias, NNUE_L1 * sizeof(float));
-            int features[32];
-            int n = nnue_get_features(b, pov, features);
-            for (int i = 0; i < n; i++) {
-                const float *row = g_nnue->ft_weight[features[i]];
-                for (int k = 0; k < NNUE_L1; k++) child->acc[pov][k] += row[k];
-            }
-            child->dirty[pov] = false;
-            continue;
         }
 
         /* Castling rook move (king move was handled above). */

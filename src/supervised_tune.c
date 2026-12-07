@@ -113,6 +113,8 @@ static float        g_margin    = 0.05f;   /* raw NNUE units ≈ margin*NNUE_OUT
 static int          g_threads   = 1;
 static unsigned int g_seed      = 42u;
 static int          g_log_every = 50;
+static bool         g_hard_negs = true;   /* hard-negative mining (default ON) */
+static float        g_val_frac = 0.05f;  /* held-out validation fraction */
 static const char  *g_csv_path  = NULL;
 static const char  *g_ckpt_in   = NULL;
 static const char  *g_ckpt_out  = "nnue_sup.bin";
@@ -311,16 +313,15 @@ static float sup_forward(const NNUENet *net, const Board *b, SupFwdCache *c) {
     c->n_stm = nnue_get_features(b, c->stm,     c->stm_feats);
     c->n_opp = nnue_get_features(b, c->stm ^ 1, c->opp_feats);
 
+    /* Feature transformer — sparse accumulation. nnue_ft_add_row is the
+     * AVX2-vectorised inner loop shared with the engine (nnue.c); the
+     * scalar loop it replaces was the largest non-BLAS cost per example. */
     memcpy(c->pre_stm, net->ft_bias, NNUE_L1 * sizeof(float));
     memcpy(c->pre_opp, net->ft_bias, NNUE_L1 * sizeof(float));
-    for (int i = 0; i < c->n_stm; i++) {
-        const float *row = net->ft_weight[c->stm_feats[i]];
-        for (int k = 0; k < NNUE_L1; k++) c->pre_stm[k] += row[k];
-    }
-    for (int i = 0; i < c->n_opp; i++) {
-        const float *row = net->ft_weight[c->opp_feats[i]];
-        for (int k = 0; k < NNUE_L1; k++) c->pre_opp[k] += row[k];
-    }
+    for (int i = 0; i < c->n_stm; i++)
+        nnue_ft_add_row(c->pre_stm, net->ft_weight[c->stm_feats[i]]);
+    for (int i = 0; i < c->n_opp; i++)
+        nnue_ft_add_row(c->pre_opp, net->ft_weight[c->opp_feats[i]]);
 
     for (int k = 0; k < NNUE_L1; k++) {
         c->x[k]           = sup_screlu(c->pre_stm[k]);
@@ -508,25 +509,62 @@ static float sup_cosine_lr(float lr_max, float lr_min, int step, int total) {
  *
  * Returns the loss contribution from this example (≥ 0).
  */
+/*
+ * Compare helper for descending sort of alternative outputs -- the hardest
+ * negatives (highest network output) come first.
+ */
+typedef struct { int idx; float out; } SupAltScore;
+
+static int sup_alt_cmp(const void *a, const void *b) {
+    const SupAltScore *x = (const SupAltScore *)a;
+    const SupAltScore *y = (const SupAltScore *)b;
+    if (x->out > y->out) return -1;
+    if (x->out < y->out) return  1;
+    return 0;
+}
+
+/*
+ * Compute the margin ranking loss and accumulate gradients for one example.
+ *
+ * b         -- position to evaluate (will be mutated then restored)
+ * best_move -- annotated best move
+ * grad      -- gradient accumulator (caller initialises and owns);
+ *              pass NULL to compute the LOSS ONLY (validation)
+ * n_neg     -- number of alternative moves to train against
+ * margin    -- hinge margin (raw NNUE units; e.g. 0.05 ~ 20 cp if scale=400)
+ * rng       -- per-thread PRNG state (modified in place)
+ * hard_negs -- true: train against the n_neg alternatives the network currently
+ *              rates HIGHEST (hard-negative mining). false: random negatives
+ *              (original behaviour).
+ *
+ * Returns the loss contribution from this example (>= 0).
+ *
+ * Hard-negative mining: every legal alternative gets a cheap forward pass
+ * (no cache, no backprop); the outputs are sorted and only the top-n_neg
+ * hardest alternatives get a cached forward + backward pass. Random
+ * negatives are mostly trivially-worse moves whose hinge is already
+ * satisfied -- they contribute ZERO gradient -- so the old sampler wasted
+ * most of its backward passes on non-informative pairs. Hard negatives
+ * concentrate the gradient on the pairs the network actually gets wrong,
+ * the standard practice for ranking losses. Cost: one extra forward per
+ * legal alternative (~1/10 the cost of a forward+backward pair).
+ */
 static double sup_example_gradient(const NNUENet *net, Board *b,
                                     Move best_move,
                                     NNUEGrad *grad,
                                     int n_neg, float margin,
-                                    unsigned int *rng) {
-    /* ── Evaluate the best-move resulting position ─────────────────────── */
+                                    unsigned int *rng,
+                                    bool hard_negs) {
+    /* -- Evaluate the best-move resulting position ---------------------- */
     SupFwdCache cache_best;
     make_move(b, best_move);
     float o_best = sup_forward(net, b, &cache_best);
     unmake_move(b);
 
-    /* ── Sample random alternative moves from the current position ─────── */
+    /* -- Collect legal alternative moves from the current position ------ */
     MoveList ml;
     gen_moves(b, &ml);
 
-    /*
-     * Build an array of legal moves that differ from best_move.
-     * We use a two-pass approach: first count legals, then sample.
-     */
     Move legal_alts[256];
     int  n_legal = 0;
     for (int i = 0; i < ml.count && n_legal < 256; i++) {
@@ -535,70 +573,82 @@ static double sup_example_gradient(const NNUENet *net, Board *b,
         legal_alts[n_legal++] = ml.moves[i];
     }
     if (n_legal == 0) {
-        /* No alternatives available — skip this example */
+        /* No alternatives available -- skip this example */
         return 0.0;
     }
 
     int n_sample = n_neg < n_legal ? n_neg : n_legal;
 
-    /* Fisher-Yates to select n_sample without replacement */
-    for (int i = 0; i < n_sample; i++) {
-        *rng = *rng * 1664525u + 1013904223u;
-        int j = i + (int)((*rng >> 1) % (unsigned)(n_legal - i));
-        Move tmp       = legal_alts[i];
-        legal_alts[i]  = legal_alts[j];
-        legal_alts[j]  = tmp;
+    /* -- Evaluate ALL alternatives (forward only, caches discarded) ------ */
+    SupAltScore *alts    = malloc((size_t)n_legal * sizeof(SupAltScore));
+    SupFwdCache *scratch = malloc(sizeof(SupFwdCache));
+    if (!alts || !scratch) { free(alts); free(scratch); return 0.0; }
+
+    for (int i = 0; i < n_legal; i++) {
+        make_move(b, legal_alts[i]);
+        alts[i].idx = i;
+        alts[i].out = sup_forward(net, b, scratch);
+        unmake_move(b);
+    }
+    free(scratch);
+
+    /* -- Select the n_sample negatives to train against ----------------- */
+    if (hard_negs) {
+        /* Hardest first: network output descending, take top-k. */
+        qsort(alts, (size_t)n_legal, sizeof(SupAltScore), sup_alt_cmp);
+    } else {
+        /* Random subset (original behaviour): Fisher-Yates. */
+        for (int i = 0; i < n_legal; i++) {
+            *rng = *rng * 1664525u + 1013904223u;
+            int j = i + (int)((*rng >> 1) % (unsigned)(n_legal - i));
+            SupAltScore tmp = alts[i];
+            alts[i] = alts[j];
+            alts[j] = tmp;
+        }
     }
 
-    /* ── Forward pass for each alternative ─────────────────────────────── */
+    /* -- Cached forward pass for each SELECTED alternative -------------- */
     SupFwdCache *cache_alts = malloc((size_t)n_sample * sizeof(SupFwdCache));
-    if (!cache_alts) return 0.0;
-
-    float *o_alts = malloc((size_t)n_sample * sizeof(float));
-    if (!o_alts) { free(cache_alts); return 0.0; }
+    if (!cache_alts) { free(alts); return 0.0; }
 
     for (int i = 0; i < n_sample; i++) {
-        make_move(b, legal_alts[i]);
-        o_alts[i] = sup_forward(net, b, &cache_alts[i]);
+        make_move(b, legal_alts[alts[i].idx]);
+        (void)sup_forward(net, b, &cache_alts[i]);
         unmake_move(b);
     }
 
-    /* ── Compute margin loss and gradients ──────────────────────────────── */
     /*
-     * L = (1/N) Σᵢ  max(0,  o* − oᵢ + margin)
+     * L = (1/N) SUM_i max(0,  o* - o_i + margin)
      *
-     * We want o* < oᵢ (best-move result is BAD for the opponent).
-     * When o* − oᵢ + margin > 0, the constraint is violated:
-     *   ∂L/∂o*   += 1/N   (push o* down)
-     *   ∂L/∂oᵢ  -= 1/N   (push oᵢ up)
+     * We want o* < o_i (best-move result is BAD for the opponent).
+     * When o* - o_i + margin > 0, the constraint is violated:
+     *   dL/do*  += 1/N   (push o* down)
+     *   dL/do_i -= 1/N   (push o_i up)
      */
-    double loss        = 0.0;
-    int    n_violated  = 0;
-    int   *violated    = malloc((size_t)n_sample * sizeof(int));
-    if (!violated) { free(o_alts); free(cache_alts); return 0.0; }
+    double loss       = 0.0;
+    int    n_violated = 0;
 
     for (int i = 0; i < n_sample; i++) {
-        float hinge = o_best - o_alts[i] + margin;
+        float hinge = o_best - alts[i].out + margin;
         if (hinge > 0.0f) {
-            loss        += (double)hinge;
-            violated[n_violated++] = i;
+            loss += (double)hinge;
+            n_violated++;
         }
     }
     loss /= (double)n_sample;
 
-    if (n_violated > 0) {
+    if (grad && n_violated > 0) {
         float dL_best = (float)n_violated / (float)n_sample;
         sup_backward(net, &cache_best, dL_best, grad);
 
         float dL_alt = -1.0f / (float)n_sample;
-        for (int vi = 0; vi < n_violated; vi++) {
-            int i = violated[vi];
-            sup_backward(net, &cache_alts[i], dL_alt, grad);
+        for (int i = 0; i < n_sample; i++) {
+            if (o_best - alts[i].out + margin > 0.0f)
+                sup_backward(net, &cache_alts[i], dL_alt, grad);
         }
     }
 
-    free(violated);
-    free(o_alts);
+    free(alts);
     free(cache_alts);
     return loss;
 }
@@ -616,6 +666,7 @@ typedef struct {
     int              n_processed;   /* Bug 2 fix: track examples that weren't skipped */
     int              n_neg;
     float            margin;
+    bool             hard_negs;
     unsigned int     rng;
 } SupGradWorker;
 
@@ -650,7 +701,8 @@ static void *sup_grad_worker_fn(void *arg) {
 
         n_processed++;
         loss += sup_example_gradient(w->net, &b, best,
-                                      w->grad, w->n_neg, w->margin, &w->rng);
+                                      w->grad, w->n_neg, w->margin, &w->rng,
+                                      w->hard_negs);
     }
 
     /* Bug 2 fix: report skip counts once per thread if anything was dropped */
@@ -670,12 +722,13 @@ static void *sup_grad_worker_fn(void *arg) {
 /*
  * Accumulate gradients for examples[0..count) in parallel across nthreads.
  * Returns the mean loss over the batch.
+ * hard_negs is forwarded to sup_example_gradient.
  */
 static double sup_batch_gradient(const NNUENet *net,
                                   const SupExample *examples, int count,
                                   NNUEGrad *grad_out,
                                   int nthreads, int n_neg, float margin,
-                                  unsigned int *rng) {
+                                  unsigned int *rng, bool hard_negs) {
     if (count <= 0) return 0.0;
     if (nthreads > count) nthreads = count;
     if (nthreads < 1)     nthreads = 1;
@@ -715,7 +768,8 @@ static double sup_batch_gradient(const NNUENet *net,
             }
             n_processed++;
             loss += sup_example_gradient(net, &b, best,
-                                          grad_out, n_neg, margin, rng);
+                                          grad_out, n_neg, margin, rng,
+                                          hard_negs);
         }
         /* Bug 3 fix: report skip summary and normalise by n_processed, not
          * count, so the loss isn't diluted by silently dropped examples. */
@@ -749,6 +803,7 @@ static double sup_batch_gradient(const NNUENet *net,
         ctxs[t].n_processed  = 0;
         ctxs[t].n_neg        = n_neg;
         ctxs[t].margin       = margin;
+        ctxs[t].hard_negs    = hard_negs;
         /* Give each thread a distinct PRNG stream */
         *rng = *rng * 1664525u + 1013904223u;
         ctxs[t].rng = *rng ^ (unsigned int)(t * 2654435761u);
@@ -777,19 +832,34 @@ static double sup_batch_gradient(const NNUENet *net,
 /*
  * Run the full supervised fine-tuning procedure.
  *
+ * Splits off a validation set (fraction val_frac of the dataset, at least
+ * 16 examples if available) BEFORE training; after every epoch the loss
+ * on this held-out set is computed and reported as a VAL line, giving a
+ * direct overfitting signal the original loop lacked.
+ *
+ * hard_negs toggles hard-negative mining in sup_example_gradient.
+ *
  * Emits machine-readable progress lines to stdout in the format:
  *   PROGRESS step=N epoch=E loss=F lr=F
  *   EPOCH_DONE epoch=E avg_loss=F
+ *   VAL epoch=E val_loss=F
  *   DONE total_steps=N final_loss=F
  *
  * These are parsed by supervised_tune.py.
  */
+/* Forward declaration — defined after sup_train_loop. */
+static double sup_batch_loss(const NNUENet *net,
+                              const SupExample *examples, int count,
+                              int n_neg, float margin, bool hard_negs,
+                              unsigned int *rng);
+
 void sup_train_loop(NNUENet *net, SupDataset *ds,
                     int epochs, int batch_size,
                     float lr_max, float lr_min,
                     int n_neg, float margin,
                     int nthreads, unsigned int seed,
-                    int log_every) {
+                    int log_every,
+                    bool hard_negs, float val_frac) {
     int total_steps = 0;
     double last_loss = 0.0;
 
@@ -797,33 +867,59 @@ void sup_train_loop(NNUENet *net, SupDataset *ds,
     NNUEGrad     *grad = malloc(sizeof(NNUEGrad));
     if (!adam || !grad) { perror("sup_train_loop: alloc"); return; }
 
-    int total_epochs_steps = epochs * ((ds->count + batch_size - 1) / batch_size);
+    /* ── Validation split ────────────────────────────────────────────
+     * Reserve the last floor(count*val_frac) rows as validation and
+     * train on the prefix. The one-time shuffle happens after the
+     * banner so the printed seed is the caller's seed. */
+    int n_val = (int)(ds->count * val_frac);
+    if (n_val < 0) n_val = 0;
+    if (n_val > 4096) n_val = 4096;
+    if (ds->count - n_val < 64) n_val = 0;   /* tiny dataset: skip val */
+    int n_train = ds->count - n_val;
+    SupExample *train_rows = ds->rows;
+
+    int total_epochs_steps = epochs * ((n_train + batch_size - 1) / batch_size);
 
     fprintf(stderr,
-            "[Supervised] dataset=%d  epochs=%d  batch=%d  lr=%.1e→%.1e\n"
-            "[Supervised] n_neg=%d  margin=%.3f  threads=%d  seed=%u\n",
-            ds->count, epochs, batch_size,
+            "[Supervised] dataset=%d (train=%d val=%d)  epochs=%d  batch=%d  lr=%.1e→%.1e\n"
+            "[Supervised] n_neg=%d  margin=%.3f  threads=%d  seed=%u\n"
+            "[Supervised] hard-negs=%s  val-frac=%.2f\n",
+            ds->count, n_train, n_val, epochs, batch_size,
             (double)lr_max, (double)lr_min,
-            n_neg, (double)margin, nthreads, seed);
+            n_neg, (double)margin, nthreads, seed,
+            hard_negs ? "ON" : "OFF", (double)val_frac);
+
+    /* One-time full shuffle so the held-out tail is random. */
+    sup_shuffle(ds, &seed);
 
     for (int ep = 1; ep <= epochs; ep++) {
-        sup_shuffle(ds, &seed);
+        /* Shuffle the TRAIN portion only (rows [0, n_train)). */
+        if (n_train > 1) {
+            for (int i = n_train - 1; i > 0; i--) {
+                seed = seed * 1664525u + 1013904223u;
+                int j = (int)((seed >> 1) % (unsigned int)(i + 1));
+                SupExample tmp = train_rows[i];
+                train_rows[i]  = train_rows[j];
+                train_rows[j]  = tmp;
+            }
+        }
 
         double epoch_loss = 0.0;
         int    n_batches  = 0;
 
         float lr = sup_cosine_lr(lr_max, lr_min, ep - 1, epochs);
 
-        int n_steps = (ds->count + batch_size - 1) / batch_size;
+        int n_steps = (n_train + batch_size - 1) / batch_size;
         for (int s = 0; s < n_steps; s++) {
             int batch_start = s * batch_size;
             int batch_end   = batch_start + batch_size;
-            if (batch_end > ds->count) batch_end = ds->count;
+            if (batch_end > n_train) batch_end = n_train;
             int cur_batch   = batch_end - batch_start;
 
             double loss = sup_batch_gradient(net,
-                              ds->rows + batch_start, cur_batch,
-                              grad, nthreads, n_neg, margin, &seed);
+                              train_rows + batch_start, cur_batch,
+                              grad, nthreads, n_neg, margin, &seed,
+                              hard_negs);
 
             /* Mean gradient, then clip */
             sup_grad_scale(grad, 1.0f / (float)cur_batch);
@@ -850,6 +946,17 @@ void sup_train_loop(NNUENet *net, SupDataset *ds,
         fprintf(stderr, "[Supervised] Epoch %3d/%d  avg_loss=%.8f  lr=%.3e\n",
                 ep, epochs, avg, (double)lr);
 
+        /* ── Validation loss on the held-out split (no gradients). ──── */
+        if (n_val > 0) {
+            unsigned int vseed = seed ^ 0x5A5A5A5Au;
+            double val_loss = sup_batch_loss(net, ds->rows + n_train, n_val,
+                                             n_neg, margin, hard_negs, &vseed);
+            printf("VAL epoch=%d val_loss=%.8f\n", ep, val_loss);
+            fflush(stdout);
+            fprintf(stderr, "[Supervised] Epoch %3d/%d  val_loss=%.8f\n",
+                    ep, epochs, val_loss);
+        }
+
         /* Save checkpoint after every epoch */
         if (nnue_save(net, g_ckpt_out) == 0)
             fprintf(stderr, "[Supervised] Checkpoint saved → %s\n", g_ckpt_out);
@@ -862,6 +969,30 @@ void sup_train_loop(NNUENet *net, SupDataset *ds,
 
     free(adam);
     free(grad);
+}
+
+/*
+ * Loss-only evaluation of examples[0..count) — used for the held-out
+ * validation split. No gradients are accumulated (sup_example_gradient
+ * takes grad=NULL). Single-threaded: the val set is small (5% of data).
+ */
+static double sup_batch_loss(const NNUENet *net,
+                              const SupExample *examples, int count,
+                              int n_neg, float margin, bool hard_negs,
+                              unsigned int *rng) {
+    if (count <= 0) return 0.0;
+    double loss = 0.0;
+    int    n_processed = 0;
+    Board b;
+    for (int i = 0; i < count; i++) {
+        if (SUP_BOARD_FROM_FEN(&b, examples[i].fen) == 0) continue;
+        Move best = SUP_MOVE_FROM_UCI(&b, examples[i].best_move);
+        if (!best || !is_legal(&b, best)) continue;
+        n_processed++;
+        loss += sup_example_gradient(net, &b, best, NULL,
+                                      n_neg, margin, rng, hard_negs);
+    }
+    return n_processed > 0 ? loss / (double)n_processed : 0.0;
 }
 
 /* ══════════════════════════════════════════════════════════════════════════
@@ -881,11 +1012,13 @@ static void print_usage(const char *prog) {
         "  --batch    <n>      minibatch size [64]\n"
         "  --lr       <f>      peak Adam LR [1e-3]\n"
         "  --lr-min   <f>      cosine-schedule floor LR [1e-5]\n"
-        "  --n-neg    <n>      random alternatives per example [7]\n"
+        "  --n-neg    <n>      negatives trained against per example [7]\n"
         "  --margin   <f>      hinge margin in raw NNUE units [0.05]\n"
         "  --threads  <n>      gradient worker threads [1]\n"
         "  --seed     <n>      PRNG seed [42]\n"
-        "  --log-every <n>     print progress every n steps [50]\n",
+        "  --log-every <n>     print progress every n steps [50]\n"
+        "  --hard-negs <0|1>   train against the hardest negatives [1]\n"
+        "  --val-frac <f>      held-out validation fraction [0.05]\n",
         prog);
 }
 
@@ -909,6 +1042,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--threads"))   { NEEDS_ARG; g_threads   = atoi(argv[++i]); }
         else if (!strcmp(argv[i], "--seed"))      { NEEDS_ARG; g_seed      = (unsigned)atoi(argv[++i]); }
         else if (!strcmp(argv[i], "--log-every")) { NEEDS_ARG; g_log_every = atoi(argv[++i]); }
+        else if (!strcmp(argv[i], "--hard-negs"))  { NEEDS_ARG; g_hard_negs = atoi(argv[++i]) != 0; }
+        else if (!strcmp(argv[i], "--val-frac"))   { NEEDS_ARG; g_val_frac = (float)atof(argv[++i]); }
         else if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
             print_usage(argv[0]); return 0;
         } else {
@@ -973,7 +1108,8 @@ int main(int argc, char **argv) {
                    g_lr_max, g_lr_min,
                    g_n_neg, g_margin,
                    g_threads, g_seed,
-                   g_log_every);
+                   g_log_every,
+                   g_hard_negs, g_val_frac);
 
     sup_csv_free(ds);
     nnue_free(g_nnue);

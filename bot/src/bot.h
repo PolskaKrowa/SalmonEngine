@@ -264,6 +264,7 @@ extern char     g_my_username[64];
 /* lichess status for the GUI (main.c writes, gui.cxx reads) */
 extern char g_lichess_status[64];   /* "stream open" / "no token" ... */
 extern bool g_leader_active;        /* event stream running           */
+extern char g_matchmaking_status[96];   /* "off" / "-> Bot (12s)" ... */
 
 bool cfg_load(const char *path, char *err, size_t errcap);
 /* write the lichess-bot-compatible subset of g_cfg back to a YAML file

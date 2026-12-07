@@ -37,6 +37,10 @@ int  g_headless = 0;
 char g_lichess_status[64] = "starting";
 bool g_leader_active      = false;
 
+/* matchmaking status for the GUI status strip: "off", "idle 12/30min",
+ * "-> SomeBot (14s)" (challenge pending), "declined by X", ... */
+char g_matchmaking_status[96] = "off";
+
 /* GUI command flags (gui.cxx raises, this loop polls) */
 volatile int g_gui_cmd_broadcast = 0;   /* GUI: push config to workers */
 volatile int g_gui_cmd_quit      = 0;   /* GUI window closed          */
@@ -122,7 +126,8 @@ static void disp_remove(const char *id) {
 
 /* ── event queue (event thread -> master main loop) ─────────────── */
 
-typedef enum { EV_GAME_START, EV_GAME_FINISH, EV_CHALLENGE_DECLINED } EKind;
+typedef enum { EV_GAME_START, EV_GAME_FINISH, EV_CHALLENGE_DECLINED,
+               EV_CHALLENGE_CANCELED } EKind;
 typedef struct {
     EKind k;
     char  id[16];
@@ -335,6 +340,119 @@ static void accept_challenges(void) {
 }
 
 /* ─────────────────────────────────────────────────────────────────── */
+/* matchmaking (challenge other bots when idle)                        */
+
+/* Why challenges used to vanish silently: lichess drops an unanswered
+ * challenge to an online bot roughly 20 seconds after creation (upstream
+ * lichess-bot uses a 25s timer), declines arrive as challengeDeclined
+ * events we used to drop on the floor, and the creation response (which
+ * carries the challenge id) was thrown away — so nothing could be
+ * correlated, nothing was cancelled and nothing was logged.  Mirroring
+ * lichess-bot's matchmaking.py we now: track the outgoing challenge,
+ * cancel it once lichess has expired it, log every outcome (accepted /
+ * declined + reason / expired), wait >= 60s between two challenges
+ * (challenge creation is rate-limited server-side), and skip opponents
+ * that declined us for a day when challenge_filter is coarse/fine.
+ *
+ * The state lives up here (not next to matchmaking_tick) because the
+ * event stream thread matches challengeCanceled events against the
+ * pending outgoing challenge by id. */
+
+#define MM_CHALLENGE_LIFE_MS  25000L    /* lichess challenge lifetime     */
+#define MM_MIN_WAIT_MS       60000L    /* min wait between two challenges */
+#define MM_DECLINE_SKIP_MS   86400000L  /* skip a decliner for 24h        */
+
+static long g_mm_last_end_ms = 0;   /* last game end (or start); idle base */
+static long g_mm_retry_ms    = 0;   /* earliest next challenge, any reason */
+static int  g_mm_fails       = 0;   /* consecutive failed /api/bot/online  */
+
+static struct {                     /* the pending outgoing challenge      */
+    char id[16];
+    char user[64];
+    bool rated;
+    int  base, inc;
+    long created_ms;
+} g_mm_pending;                      /* id[0] == 0: none pending           */
+
+static struct { char user[64]; long until_ms; } g_mm_declined[16];
+static int  g_mm_declined_n = 0;
+
+static void mm_set_status(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(g_matchmaking_status, sizeof g_matchmaking_status, fmt, ap);
+    va_end(ap);
+}
+
+static void mm_declined_add(const char *user, long now) {
+    if (!user || !user[0]) return;
+    for (int i = 0; i < g_mm_declined_n; i++)
+        if (strcasecmp(g_mm_declined[i].user, user) == 0) {
+            g_mm_declined[i].until_ms = now + MM_DECLINE_SKIP_MS;
+            return;
+        }
+    if (g_mm_declined_n < 16) {
+        snprintf(g_mm_declined[g_mm_declined_n].user, 64, "%s", user);
+        g_mm_declined[g_mm_declined_n].until_ms = now + MM_DECLINE_SKIP_MS;
+        g_mm_declined_n++;
+    }
+}
+
+/* true when `user` declined us recently; also prunes expired entries */
+static bool mm_declined_skip(const char *user, long now) {
+    int w = 0;
+    for (int i = 0; i < g_mm_declined_n; i++) {
+        if (g_mm_declined[i].until_ms > now) {
+            if (user && strcasecmp(g_mm_declined[i].user, user) == 0)
+                return true;
+            g_mm_declined[w++] = g_mm_declined[i];
+        }
+    }
+    g_mm_declined_n = w;
+    return false;
+}
+
+/* human explanation for a lichess declineReasonKey (upstream's map) */
+static const char *mm_decline_hint(const char *key) {
+    if (!key || !key[0]) return "no reason given";
+    if (!strcasecmp(key, "tooFast"))     return "our time control is too fast for them";
+    if (!strcasecmp(key, "tooSlow"))     return "our time control is too slow for them";
+    if (!strcasecmp(key, "timeControl")) return "they do not accept this time control";
+    if (!strcasecmp(key, "rated"))       return "they only play casual games";
+    if (!strcasecmp(key, "casual"))      return "they only play rated games";
+    if (!strcasecmp(key, "variant"))     return "they do not play this variant";
+    if (!strcasecmp(key, "standard"))    return "they do not play standard chess";
+    if (!strcasecmp(key, "noBot"))       return "they do not play bots";
+    if (!strcasecmp(key, "later"))       return "they are busy right now";
+    if (!strcasecmp(key, "generic"))     return "they declined without a specific reason";
+    return "";
+}
+
+/* challengeDeclined (event stream): our challenge was turned down */
+static void mm_on_declined(const char *id, const char *user, const char *reason) {
+    const char *hint = mm_decline_hint(reason);
+    if (!hint[0]) hint = "unknown reason";
+    LOGI("matchmaking: %s declined our challenge — %s (declineReasonKey: %s)",
+         user && user[0] ? user : "the opponent", hint,
+         reason && reason[0] ? reason : "?");
+
+    if (g_mm_pending.id[0] && (!id || !id[0] || strcmp(id, g_mm_pending.id) == 0)) {
+        g_mm_retry_ms = g_mm_pending.created_ms + MM_MIN_WAIT_MS;
+        g_mm_pending.id[0] = 0;
+    } else {
+        g_mm_retry_ms = now_ms() + MM_MIN_WAIT_MS;
+    }
+
+    const MatchmakingCfg *m = &g_cfg.matchmaking;
+    if (user && user[0] && strcmp(m->challenge_filter, "none") != 0) {
+        mm_declined_add(user, now_ms());
+        LOGI("matchmaking: will not challenge %s for the next 24h "
+             "(challenge_filter: %s)", user, m->challenge_filter);
+    }
+    mm_set_status("declined by %s", user && user[0] ? user : "opponent");
+}
+
+/* ─────────────────────────────────────────────────────────────────── */
 /* event stream thread (master only) */
 
 static atomic_bool g_ev_running = false;
@@ -447,17 +565,27 @@ static void *event_thread(void *arg) {
             } else if (strcmp(t ? t : "", "challengeCanceled") == 0) {
                 JVal *ch = j_get(j, "challenge");
                 const char *id = ch ? j_gets(ch, "id") : NULL;
+                JVal *opp = ch ? j_get(ch, "destUser") : NULL;
+                const char *cuser = opp ? j_gets(opp, "name") : NULL;
                 if (id) {
                     challenge_queue_remove(id);
                     active_remove(id);
                     LOGI("challenge %s canceled", id);
+                    /* our own outgoing challenge (e.g. cancelled by the
+                     * opponent's side or by lichess): match it by id so
+                     * the main loop can stop waiting for it */
+                    if (g_mm_pending.id[0] && strcmp(g_mm_pending.id, id) == 0)
+                        ev_push(EV_CHALLENGE_CANCELED, id,
+                                cuser ? cuser : "", NULL);
                 }
             } else if (strcmp(t ? t : "", "challengeDeclined") == 0) {
                 JVal *ch = j_get(j, "challenge");
                 JVal *opp = ch ? j_get(ch, "destUser") : NULL;
+                const char *id   = ch ? j_gets(ch, "id") : NULL;
                 const char *user = opp ? j_gets(opp, "name") : NULL;
                 const char *reason = ch ? j_gets(ch, "declineReasonKey") : NULL;
-                ev_push(EV_CHALLENGE_DECLINED, NULL, user ? user : "", reason ? reason : "");
+                ev_push(EV_CHALLENGE_DECLINED, id, user ? user : "",
+                        reason ? reason : "");
             }
             json_free(j);
         }
@@ -615,23 +743,60 @@ static void scan_ongoing_games(void) {
 }
 
 /* ─────────────────────────────────────────────────────────────────── */
-/* matchmaking (challenge other bots when idle)                         */
-
-static long g_last_matchmaking_ms = 0;   /* last round that fired */
-static long g_mm_retry_ms     = 0;      /* error backoff: earliest next try */
-static int  g_mm_fails        = 0;      /* consecutive failed rounds */
+/* matchmaking rounds (challenge other bots when idle)                  */
+/* (state + outcome handlers live above the event stream thread)       */
 
 static void matchmaking_tick(void) {
     MatchmakingCfg *m = &g_cfg.matchmaking;
-    if (!m->allow_matchmaking) return;
-    if (g_active_n > 0 && !m->allow_during_games) return;
-    if (g_chq_n > 0) return;                    /* pending inbound */
-
-    long idle_needed = (long)m->challenge_timeout * 60 * 1000;
     long now = now_ms();
-    if (g_last_matchmaking_ms == 0) { g_last_matchmaking_ms = now; return; }
-    if (now < g_mm_retry_ms) return;     /* backing off after errors */
-    if (now - g_last_matchmaking_ms < idle_needed) return;
+
+    if (!m->allow_matchmaking) { mm_set_status("off"); return; }
+    if (g_active_n > 0 && !m->allow_during_games) {
+        mm_set_status("%d game%s — paused", g_active_n,
+                      g_active_n == 1 ? "" : "s");
+        return;
+    }
+    if (g_chq_n > 0) { mm_set_status("inbound queue"); return; }
+
+    if (g_mm_last_end_ms == 0) g_mm_last_end_ms = now;
+
+    /* a live outgoing challenge: give the opponent lichess's ~20s answer
+     * window, then cancel whatever is left and try someone else */
+    if (g_mm_pending.id[0]) {
+        long age = now - g_mm_pending.created_ms;
+        if (age < MM_CHALLENGE_LIFE_MS) {
+            mm_set_status("-> %s (%lds)", g_mm_pending.user, age / 1000);
+            return;
+        }
+        char cpath[64];
+        snprintf(cpath, sizeof cpath, "/api/challenge/%s/cancel",
+                 g_mm_pending.id);
+        int cc = lichess_post(cpath, NULL);
+        LOGW("matchmaking: %s never answered our challenge %s (%d+%d, %ds "
+             "pending) — cancelled (HTTP %d), trying another opponent",
+             g_mm_pending.user, g_mm_pending.id, g_mm_pending.base,
+             g_mm_pending.inc, (int)(age / 1000), cc);
+        g_mm_retry_ms = g_mm_pending.created_ms + MM_MIN_WAIT_MS;
+        g_mm_pending.id[0] = 0;
+        mm_set_status("expired, next in %lds",
+                      (g_mm_retry_ms - now) / 1000);
+        /* fall through: the retry gate below decides when to re-fire */
+    }
+
+    if (now < g_mm_retry_ms) {
+        mm_set_status("next in %lds", (g_mm_retry_ms - now) / 1000);
+        return;
+    }
+
+    /* upstream semantics: challenge_timeout is the idle time after the
+     * last game ended before a new challenge goes out — NOT a delay
+     * between consecutive attempts against unresponsive opponents */
+    long idle_needed = (long)m->challenge_timeout * 60 * 1000;
+    if (now - g_mm_last_end_ms < idle_needed) {
+        mm_set_status("idle %ld/%dmin",
+                      (now - g_mm_last_end_ms) / 60000, m->challenge_timeout);
+        return;
+    }
 
     /* pick a random online bot: GET /api/bot/online?nb=512 — NDJSON,
      * one user object per line (the old /api/bot/users path is not real).
@@ -649,6 +814,7 @@ static void matchmaking_tick(void) {
         g_mm_retry_ms = now + backoff_s * 1000;
         LOGW("matchmaking: /api/bot/online -> HTTP %d (next try in %lds)",
              code, backoff_s);
+        mm_set_status("api error");
         return;
     }
 
@@ -680,6 +846,7 @@ static void matchmaking_tick(void) {
         for (int k = 0; k < m->n_block_list; k++)
             if (strcasecmp(m->block_list[k], uname) == 0) blocked = true;
         if (blocked) continue;
+        if (mm_declined_skip(uname, now)) continue;   /* declined us today */
         JVal *perfs = j_get(b, "perfs");
         JVal *bl = perfs ? j_get(perfs, "blitz") : NULL;
         double r = bl ? j_getn(bl, "rating") : 0;
@@ -702,14 +869,62 @@ static void matchmaking_tick(void) {
         snprintf(f_lim, sizeof f_lim, "clock.limit=%d", it);
         snprintf(f_inc, sizeof f_inc, "clock.increment=%d", ic);
         char *fields[5] = { f_var, f_rated, f_lim, f_inc, NULL };
-        int rc = lichess_post(path, fields);
-        LOGI("matchmaking: challenged %s (%d+%d, %s) -> HTTP %d",
-             uname, it, ic, rated ? "rated" : "casual", rc);
+
+        /* keep the response: it carries the challenge id we need to
+         * correlate declines / cancellations / the accepting gameStart */
+        char rbody[8192];
+        int rc = lichess_post_body(path, fields, rbody, sizeof rbody);
+        if (rc == 200) {
+            const char *cid = NULL;
+            JVal *rj = json_parse(rbody);
+            if (rj) cid = j_gets(rj, "id");
+            if (cid && cid[0]) {
+                memset(&g_mm_pending, 0, sizeof g_mm_pending);
+                snprintf(g_mm_pending.id, 16, "%s", cid);
+                snprintf(g_mm_pending.user, 64, "%s", uname);
+                g_mm_pending.rated  = rated;
+                g_mm_pending.base   = it;
+                g_mm_pending.inc    = ic;
+                g_mm_pending.created_ms = now;
+                LOGI("matchmaking: challenged %s (%d+%d, %s) — challenge %s "
+                     "queued, waiting for acceptance",
+                     uname, it, ic, rated ? "rated" : "casual", cid);
+                mm_set_status("-> %s", uname);
+            } else {
+                LOGI("matchmaking: challenged %s (%d+%d, %s) — created, but "
+                     "the response carries no challenge id (untracked)",
+                     uname, it, ic, rated ? "rated" : "casual");
+                mm_set_status("-> %s (untracked)", uname);
+            }
+            if (rj) json_free(rj);
+        } else {
+            /* lichess explains rejections in the body, e.g.
+             * {"error":"This time control is not supported"} */
+            char emsg[160] = "";
+            JVal *rj = json_parse(rbody);
+            if (rj) {
+                const char *e = j_gets(rj, "error");
+                if (e) snprintf(emsg, sizeof emsg, "%s", e);
+                json_free(rj);
+            }
+            LOGE("matchmaking: challenge to %s rejected — HTTP %d%s%s "
+                 "(check the matchmaking time-control pools)",
+                 uname, rc, emsg[0] ? ": " : "", emsg);
+            mm_set_status("challenge rejected");
+        }
+        /* challenge creation is rate-limited: >= 60s between two, also
+         * when the round produced nothing or failed */
+        if (g_mm_retry_ms < now + MM_MIN_WAIT_MS)
+            g_mm_retry_ms = now + MM_MIN_WAIT_MS;
         break;
     }
+    if (tries > 10)
+        LOGW("matchmaking: no acceptable opponent among %d online bots "
+             "(rating filters or block list)", n_bots);
     for (int i = 0; i < n_bots; i++) json_free(bots[i]);
     g_mm_fails = 0;              /* the round succeeded */
-    g_last_matchmaking_ms = now;
+    /* no g_last_matchmaking_ms any more: pacing is g_mm_last_end_ms (idle
+     * after games) + g_mm_retry_ms (60s between attempts) + g_mm_pending */
 }
 
 /* ─────────────────────────────────────────────────────────────────── */
@@ -765,6 +980,8 @@ static void on_game_done(const char *game_id) {
     if (e && e->st != DS_PENDING_REMOTE) disp_remove(game_id);
     else if (e) e->st = DS_DONE;   /* pending will be cleaned by timeout */
     LOGI("game %s finished locally", game_id);
+    /* matchmaking: the idle window before the next challenge starts here */
+    g_mm_last_end_ms = now_ms();
 }
 
 static void *master_loop(void *arg) {
@@ -810,6 +1027,30 @@ static void *master_loop(void *arg) {
     if (!leader)
         LOGW("master: not opening the event stream (see status above); "
              "workers can still connect and be managed from the GUI");
+
+    /* what matchmaking will offer — so an invalid pool (e.g. ultraBullet
+     * limits lichess rejects for bots) is visible before the challenges
+     * start failing */
+    if (g_cfg.matchmaking.allow_matchmaking) {
+        const MatchmakingCfg *m = &g_cfg.matchmaking;
+        char pools[128] = "";
+        int pl = 0;
+        for (int i = 0; i < m->n_initial_time && pl < 120; i++)
+            pl += snprintf(pools + pl, sizeof pools - pl, "%s%d",
+                           i ? "," : "", m->initial_time[i]);
+        char incs[128] = "";
+        int il = 0;
+        for (int i = 0; i < m->n_increment && il < 120; i++)
+            il += snprintf(incs + il, sizeof incs - il, "%s%d",
+                           i ? "," : "", m->increment[i]);
+        if (!pools[0]) snprintf(pools, sizeof pools, "60 (default)");
+        if (!incs[0])  snprintf(incs, sizeof incs, "1 (default)");
+        LOGI("matchmaking: on — idle %dmin after a game, mode %s, "
+             "time pools %s+%s, filter %s (opponents that decline are "
+             "skipped for 24h when the filter is not 'none')",
+             m->challenge_timeout, m->challenge_mode, pools, incs,
+             m->challenge_filter);
+    }
 
     game_set_done_cb(on_game_done);
 
@@ -911,14 +1152,41 @@ static void *master_loop(void *arg) {
         pthread_mutex_unlock(&g_evq_mtx);
 
         for (int i = 0; i < nev; i++) {
-            if (evs[i].k == EV_GAME_START)
+            if (evs[i].k == EV_GAME_START) {
+                /* lichess reuses the challenge id as the game id: the
+                 * pending outgoing challenge was accepted */
+                if (g_mm_pending.id[0] &&
+                    strcmp(g_mm_pending.id, evs[i].id) == 0) {
+                    LOGI("matchmaking: %s accepted our challenge — "
+                         "game %s starting",
+                         g_mm_pending.user, evs[i].id);
+                    g_mm_pending.id[0] = 0;
+                    g_mm_retry_ms = now_ms() + MM_MIN_WAIT_MS;
+                    mm_set_status("accepted by %s", g_mm_pending.user);
+                }
                 dispatch_game_start(evs[i].id, evs[i].user, false);
+            }
             else if (evs[i].k == EV_GAME_FINISH) {
                 active_remove(evs[i].id);
                 disp_remove(evs[i].id);
                 LOGI("game %s finished (event stream)", evs[i].id);
+                /* matchmaking: challenge_timeout counts from the last
+                 * game end, like upstream lichess-bot */
+                g_mm_last_end_ms = now_ms();
             }
-            /* EV_CHALLENGE_DECLINED: matchmaking outcome; nothing to do */
+            else if (evs[i].k == EV_CHALLENGE_DECLINED)
+                mm_on_declined(evs[i].id, evs[i].user, evs[i].reason);
+            else if (evs[i].k == EV_CHALLENGE_CANCELED) {
+                if (g_mm_pending.id[0] &&
+                    strcmp(g_mm_pending.id, evs[i].id) == 0) {
+                    LOGW("matchmaking: challenge to %s (id %s) was canceled "
+                         "before a game started", g_mm_pending.user,
+                         g_mm_pending.id);
+                    g_mm_retry_ms = g_mm_pending.created_ms + MM_MIN_WAIT_MS;
+                    g_mm_pending.id[0] = 0;
+                    mm_set_status("canceled");
+                }
+            }
         }
 
         /* accept queued challenges while capacity allows */

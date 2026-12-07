@@ -140,7 +140,10 @@ matchmaking:
   allow_matchmaking: false         # Challenge other bots when idle.
   allow_during_games: false
   challenge_variant: "random"
-  challenge_timeout: 30            # Minutes idle before challenging.
+  # Minutes to wait after the last game ended before a new challenge goes
+  # out (lichess drops an unanswered challenge after ~20s; it is cancelled
+  # and another opponent is tried at least 60s later).
+  challenge_timeout: 30
   challenge_initial_time:
     - 60
     - 180
@@ -152,6 +155,10 @@ matchmaking:
   opponent_rating_difference: 300
   rating_preference: "none"
   challenge_mode: "random"
+  # What to do when an opponent declines our challenge:
+  #   none   just log the decline
+  #   coarse skip that opponent for 24h
+  #   fine   skip that opponent for 24h (same as coarse for now)
   challenge_filter: "none"
 
 # pgn_directory: "game_records"   # Save finished games as PGN files.

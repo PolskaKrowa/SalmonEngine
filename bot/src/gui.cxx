@@ -227,6 +227,7 @@ struct Console {
     Fl_Output *out_games;
     Fl_Output *out_nps;
     Fl_Output *out_node;
+    Fl_Output *out_mm;
 
     /* games tab */
     Fl_Browser *games;
@@ -1083,6 +1084,8 @@ static void tick(void *) {
     snprintf(node, sizeof node, "%.32s", g_cfg.salmon.node_id);
     snprintf(buf, sizeof buf, "node: %s", node);
     C.out_node->value(buf);
+    snprintf(buf, sizeof buf, "mm: %s", g_matchmaking_status);
+    C.out_mm->value(buf);
 
     drain_log();
 
@@ -1604,8 +1607,12 @@ int gui_run(void) {
     C.out_games->box(FL_FLAT_BOX); C.out_games->textsize(10);
     C.out_nps = new Fl_Output(450, sy + 4, 110, 22);
     C.out_nps->box(FL_FLAT_BOX); C.out_nps->textsize(10);
-    C.out_node = new Fl_Output(564, sy + 4, 200, 22);
+    C.out_node = new Fl_Output(564, sy + 4, 130, 22);
     C.out_node->box(FL_FLAT_BOX); C.out_node->textsize(10);
+    /* matchmaking state: off / idle -> next challenge / -> Opponent */
+    C.out_mm = new Fl_Output(698, sy + 4, 230, 22);
+    C.out_mm->box(FL_FLAT_BOX); C.out_mm->textsize(10);
+    C.out_mm->textcolor(fl_darker(FL_BLUE));
     Fl_Box *logo = new Fl_Box(FL_NO_BOX, W - 46, sy + 1, 44, 28, "");
     logo->image(&ico_salmon);
     status->end();

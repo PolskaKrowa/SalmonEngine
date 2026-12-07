@@ -730,20 +730,27 @@ class Handler(BaseHTTPRequestHandler):
         elif path.endswith("/takeback/decline"):
             self._ok()
 
+        elif path.startswith("/api/challenge/") and path.endswith("/cancel"):
+            cid = path.split("/api/challenge/")[1].split("/")[0]
+            log(f"challenge {cid} cancelled by bot")
+            self._ok()
+
         elif path.startswith("/api/challenge/") and "/accept" not in path \
-                and "/decline" not in path and path.count("/") == 3:
+                and "/decline" not in path and "/cancel" not in path \
+                and path.count("/") == 3:
             # matchmaking: bot challenges {username}; mock accepts at once
             user = path.rsplit("/", 1)[1]
             gid = f"mm{len(GAMES) + 1}"
             with LOCK:
                 g = MockGame(gid, user, True, 60000, 1000, 99, [])
                 GAMES[gid] = g
-            event_push(g.challenge_obj())
+                event_push(g.challenge_obj())
             log(f"matchmaking challenge to {user} accepted ({gid})")
             def start():
                 event_push({"type": "gameStart", "game": {"id": gid}})
             threading.Timer(0.5, start).start()
-            self._ok()
+            # the creation response carries the challenge id (like lichess)
+            self._json(200, g.challenge_obj()["challenge"])
 
         else:
             self._json(404, {"error": "not found"})

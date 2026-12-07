@@ -79,9 +79,11 @@ salmonbot: $(OBJ)
 src/gui.o: src/gui.cxx src/gui.h src/bot.h src/netcfg.h src/xpm_icons.h
 	$(CXX) $(CXXFLAGS) $(GUI_CXXFLAGS) $(INC) -c -o $@ $<
 
-# syntax-only pass compiles the C sources plus the GUI when available
-check: $(SRC)
-	$(CC) $(CFLAGS) $(DEFINES) $(INC) -fsyntax-only $(SRC)
+# syntax-only pass compiles the C sources; the GUI (C++) is checked
+# separately below -- cc cannot parse gui.cxx's FLTK headers
+CSRC := $(filter-out src/gui.cxx,$(SRC))
+check: $(CSRC)
+	$(CC) $(CFLAGS) $(DEFINES) $(INC) -fsyntax-only $(CSRC)
 ifneq ($(FLTK_CONFIG),)
 	$(CXX) $(CXXFLAGS) $(GUI_CXXFLAGS) $(INC) -fsyntax-only src/gui.cxx
 endif

@@ -41,9 +41,12 @@ typedef struct {
     uint8_t  _pad;       /* explicit pad to reach 16 bytes             */
 } TTEntry;               /* sizeof = 16 bytes                          */
 
-/* Number of entries per bucket.  2 is a good default — more entries
- * per bucket improves hit rate but increases probe cost. */
-#define TT_BUCKET_SLOTS 2
+/* Number of entries per bucket.  3 matches Stockfish/Ethereal — more
+ * entries per bucket improves hit rate without measurably increasing
+ * probe cost (3×16-byte entries = 48 bytes, fits in a cache line).
+ * Must be paired with the SF-style depth - 8*age priority function
+ * in tt.c for proper replacement. */
+#define TT_BUCKET_SLOTS 3
 
 /* ──────────────────────────────────────────────
  *  API
@@ -72,6 +75,13 @@ void tt_prefetch(uint64_t key);
 
 /* Store an entry. */
 void tt_store(uint64_t key, int score, Move move, int depth, int flag, int ply);
+
+/* OPT-SMP-3: Expose the TT base pointer and entry count for NUMA
+ * first-touch initialization.  Each worker thread touches its slice
+ * of the TT at search startup so pages are distributed across NUMA
+ * nodes (Linux first-touch policy).  No-op on single-socket systems. */
+void *tt_base_ptr(void);
+size_t tt_entry_count(void);
 
 /* Mate-distance adjustment helpers */
 static inline int score_to_tt (int score, int ply) {

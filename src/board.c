@@ -39,6 +39,12 @@ void board_init(void) {
 
     for (int i = 0; i < 8; i++)
         ZKEYS.ep[i] = xorshift64(&seed);
+
+    /* CORR: random keys for the count-based material signature. */
+    for (int c = 0; c < 2; c++)
+        for (int pt = 0; pt < 5; pt++)
+            for (int n = 0; n < 10; n++)
+                ZKEYS.mat_count[c][pt][n] = xorshift64(&seed);
 }
 
 /* ──────────────────────────────────────────────
@@ -76,7 +82,41 @@ void board_start_pos(Board *b) {
 /* ──────────────────────────────────────────────
  *  FEN parser
  * ────────────────────────────────────────────── */
+/* Validate the piece-placement field of a FEN before mutating the board.
+ *
+ * ROBUST: the old parser accepted malformed ranks silently and WORSE: a
+ * rank wider than 8 squares wrapped the overflow into the NEXT rank
+ * (file kept incrementing past 7), planting phantom pieces one rank
+ * below — e.g. "2P2KP1P" (9 squares) put a phantom pawn on a4.  A GUI
+ * normally sends well-formed FENs, but hand-typed / logged FENs are
+ * routinely off by one square, and a corrupted position poisons every
+ * subsequent decision.  Now: exactly 8 ranks, each summing to exactly
+ * 8 squares, only legal characters — otherwise the board is left
+ * untouched and the caller is told the FEN was rejected. */
+static bool fen_validate_placement(const char *fen) {
+    int rank = 7, file = 0;
+    const char *p = fen;
+    static const char *piece_chars = "PNBRQKpnbrqk";
+    while (*p && *p != ' ') {
+        char c = *p++;
+        if (c == '/') {
+            if (file != 8) return false;   /* rank must sum to exactly 8 */
+            if (rank == 0) return false;   /* more than 8 ranks */
+            rank--; file = 0;
+        }
+        else if (c >= '1' && c <= '8') { file += c - '0'; }
+        else {
+            if (!strchr(piece_chars, c)) return false;
+            file++;
+        }
+        if (file > 8) return false;       /* rank wider than 8 squares */
+    }
+    return rank == 0 && file == 8;        /* exactly 8 ranks, last one full */
+}
+
 bool board_from_fen(Board *b, const char *fen) {
+    if (!fen || !fen_validate_placement(fen)) return false;
+
     board_clear(b);
 
     /* Piece placement */
@@ -94,8 +134,6 @@ bool board_from_fen(Board *b, const char *fen) {
             Color col = (piece_idx >= 6) ? BLACK : WHITE;
             PieceType pt = (PieceType)(piece_idx % 6);
             Square sq = (Square)(rank * 8 + file);
-            /* put_piece hashes incrementally, but hash not started yet; 
-               we will compute it from scratch at the end */
             Bitboard s = SQUARE_BB[sq];
             b->pieces[col][pt] |= s;
             b->occ[col]        |= s;
@@ -143,6 +181,26 @@ bool board_from_fen(Board *b, const char *fen) {
     if (*p) b->fullmove = atoi(p);
 
     b->hash = compute_hash(b);
+
+    /* CORR: recompute the correction-history keys from scratch.  The
+     * incremental helpers in board.h maintain them during make/unmake,
+     * but the FEN parser places pieces directly (bypassing put_piece),
+     * so the initial values are derived here.  mat_key follows the same
+     * count-based invariant as put_piece/remove_piece (counts clamped
+     * to 9). */
+    b->pawn_key = 0;
+    b->mat_key  = 0;
+    for (int c = 0; c < 2; c++) {
+        Bitboard pb = b->pieces[c][PAWN];
+        while (pb) {
+            int sq = bb_pop(&pb);
+            b->pawn_key ^= ZKEYS.piece[c][PAWN][sq];
+        }
+        for (int pt = KNIGHT; pt <= QUEEN; pt++) {
+            int n = bb_popcount(b->pieces[c][pt]);
+            b->mat_key ^= ZKEYS.mat_count[c][pt][n > 9 ? 9 : n];
+        }
+    }
     return true;
 }
 
@@ -170,6 +228,14 @@ void board_print(const Board *b) {
 
 /* ──────────────────────────────────────────────
  *  Attack detection
+ *
+ *  OPT-SKIP-SLIDER: skip the expensive slider lookups when the attacker
+ *  has no sliders of the relevant type.  In endgames (K+P, K+minor+P)
+ *  this saves 2 slider lookups per is_square_attacked call — at 1.3M
+ *  calls per search, that's ~2.6M saved slider lookups.
+ *
+ *  In the middlegame the check is essentially free (one OR + non-zero
+ *  test) and the slider lookups proceed as before.
  * ────────────────────────────────────────────── */
 bool is_square_attacked(const Board *b, Square sq, Color attacker) {
     Bitboard occ = b->occ[2];
@@ -177,10 +243,27 @@ bool is_square_attacked(const Board *b, Square sq, Color attacker) {
     if (PAWN_ATTACKS[attacker ^ 1][sq] & b->pieces[attacker][PAWN])   return true;
     if (KNIGHT_ATTACKS[sq]             & b->pieces[attacker][KNIGHT])  return true;
     if (KING_ATTACKS[sq]               & b->pieces[attacker][KING])    return true;
-    if (bishop_attacks(sq, occ)        & (b->pieces[attacker][BISHOP]
-                                        | b->pieces[attacker][QUEEN])) return true;
-    if (rook_attacks(sq, occ)          & (b->pieces[attacker][ROOK]
-                                        | b->pieces[attacker][QUEEN])) return true;
+
+    /* Slider checks — gated on enemy material so we skip the slider
+     * lookup entirely when there's nothing to find. */
+    Bitboard diag_attackers = b->pieces[attacker][BISHOP] | b->pieces[attacker][QUEEN];
+    if (diag_attackers && (bishop_attacks(sq, occ) & diag_attackers)) return true;
+    Bitboard orth_attackers = b->pieces[attacker][ROOK]   | b->pieces[attacker][QUEEN];
+    if (orth_attackers && (rook_attacks(sq, occ)   & orth_attackers)) return true;
+    return false;
+}
+
+/* OPT-PIN: occupancy-parameterised version for king-move legality. */
+bool is_square_attacked_with_occ(const Board *b, Square sq, Color attacker,
+                                  Bitboard occ) {
+    if (PAWN_ATTACKS[attacker ^ 1][sq] & b->pieces[attacker][PAWN])   return true;
+    if (KNIGHT_ATTACKS[sq]             & b->pieces[attacker][KNIGHT])  return true;
+    if (KING_ATTACKS[sq]               & b->pieces[attacker][KING])    return true;
+
+    Bitboard diag_attackers = b->pieces[attacker][BISHOP] | b->pieces[attacker][QUEEN];
+    if (diag_attackers && (bishop_attacks(sq, occ) & diag_attackers)) return true;
+    Bitboard orth_attackers = b->pieces[attacker][ROOK]   | b->pieces[attacker][QUEEN];
+    if (orth_attackers && (rook_attacks(sq, occ)   & orth_attackers)) return true;
     return false;
 }
 
@@ -266,17 +349,31 @@ void make_move(Board *b, Move m) {
         b->hash ^= ZKEYS.ep[b->ep_sq & 7];
     }
 
-    /* Update castling rights */
+    /* Update castling rights.
+     * OPT-I: fully-initialized 64-entry table where every non-castling-
+     * relevant square has mask ~0 (no rights removed), so we can index
+     * without a fallback branch.  The previous code relied on C's
+     * default-zero initialization for unlisted indices and then branched
+     * to convert 0 → ~0; this version is branchless.
+     *
+     * Square indices: A1=0, E1=4, H1=7, A8=56, E8=60, H8=63.
+     * Mask values: ~CR_WQ = ~2 = 0xFFFFFFFD, ~(CR_WK|CR_WQ) = ~3 = 0xFFFFFFFC,
+     *              ~CR_WK = ~1 = 0xFFFFFFFE, similarly for black. */
     static const int castle_mask[64] = {
-        [A1]=~CR_WQ, [E1]=~(CR_WK|CR_WQ), [H1]=~CR_WK,
-        [A8]=~CR_BQ, [E8]=~(CR_BK|CR_BQ), [H8]=~CR_BK,
+        /* a1 */ ~CR_WQ,             /* b1 */ ~0, ~0, ~0,
+        /* e1 */ ~(CR_WK|CR_WQ),     /* f1 */ ~0, ~0,
+        /* h1 */ ~CR_WK,
+        /* a2..h2 */ ~0, ~0, ~0, ~0, ~0, ~0, ~0, ~0,
+        /* a3..h3 */ ~0, ~0, ~0, ~0, ~0, ~0, ~0, ~0,
+        /* a4..h4 */ ~0, ~0, ~0, ~0, ~0, ~0, ~0, ~0,
+        /* a5..h5 */ ~0, ~0, ~0, ~0, ~0, ~0, ~0, ~0,
+        /* a6..h6 */ ~0, ~0, ~0, ~0, ~0, ~0, ~0, ~0,
+        /* a7..h7 */ ~0, ~0, ~0, ~0, ~0, ~0, ~0, ~0,
+        /* a8 */ ~CR_BQ,             /* b8 */ ~0, ~0, ~0,
+        /* e8 */ ~(CR_BK|CR_BQ),     /* f8 */ ~0, ~0,
+        /* h8 */ ~CR_BK
     };
-    /* For all other squares the mask is -1 (0xFF...FF) */
-    int cm_from = (from < 64) ? castle_mask[from] : ~0;
-    int cm_to   = (to   < 64) ? castle_mask[to]   : ~0;
-    if (cm_from == 0) cm_from = ~0; /* not a castling-relevant square */
-    if (cm_to   == 0) cm_to   = ~0;
-    b->castle &= cm_from & cm_to;
+    b->castle &= castle_mask[from] & castle_mask[to];
 
     /* Finalise hash */
     b->hash ^= ZKEYS.castle[b->castle];
@@ -299,7 +396,14 @@ void unmake_move(Board *b) {
     b->ep_sq     = u->ep_sq;
     b->castle    = u->castle;
     b->halfmove  = u->halfmove;
-    b->hash      = u->hash;
+    /* NOTE: Do NOT restore b->hash here yet.  The put_piece / move_piece /
+     * remove_piece calls below each XOR the hash incrementally, which
+     * would corrupt a restored hash.  Instead, we let those calls
+     * re-derive the hash delta (they undo the make_move's hash delta),
+     * and then we restore the saved hash at the very end.  Failing to
+     * do this was the root cause of the "illegal position" / "two
+     * kings" bug: the hash drifted from the actual board state,
+     * causing TT entries from unrelated positions to be applied. */
     b->ply--;
     if (us == BLACK) b->fullmove--;
 
@@ -334,6 +438,9 @@ void unmake_move(Board *b) {
         Square rt = (us == WHITE) ? A1 : A8;
         move_piece(b, us, ROOK, rf, rt);
     }
+
+    /* Now restore the saved hash — after all piece ops are done. */
+    b->hash = u->hash;
 }
 
 /* ──────────────────────────────────────────────
@@ -383,4 +490,107 @@ uint64_t perft(Board *b, int depth) {
         unmake_move(b);
     }
     return nodes;
+}
+
+/* ──────────────────────────────────────────────
+ *  board_key_after — incremental Zobrist hash for the position after
+ *  playing move `m`, without calling make_move.  Used for speculative
+ *  TT prefetch (OPT-PF).
+ *
+ *  The hash delta must EXACTLY match what make_move XORs — otherwise
+ *  the speculative prefetch points at the wrong TT bucket.  We
+ *  replicate the logic of make_move's hash updates:
+ *
+ *    1. Remove old castle + EP keys (XOR off)
+ *    2. Apply castle-rights mask (from/to squares)
+ *    3. Add new castle key (XOR on)
+ *    4. Remove captured piece (if any)
+ *    5. Move piece (remove from, add to) OR handle promotion
+ *    6. Move castling rook (if castle)
+ *    7. Set new EP square (if double-push)
+ *    8. Flip side-to-move
+ *
+ *  We need the castle_mask table here too — duplicate it (small).
+ *  See make_move() for the authoritative version.
+ * ────────────────────────────────────────────── */
+static const int board_castle_mask[64] = {
+    /* a1 */ ~CR_WQ,             /* b1 */ ~0, ~0, ~0,
+    /* e1 */ ~(CR_WK|CR_WQ),     /* f1 */ ~0, ~0,
+    /* h1 */ ~CR_WK,
+    /* a2..h2 */ ~0, ~0, ~0, ~0, ~0, ~0, ~0, ~0,
+    /* a3..h3 */ ~0, ~0, ~0, ~0, ~0, ~0, ~0, ~0,
+    /* a4..h4 */ ~0, ~0, ~0, ~0, ~0, ~0, ~0, ~0,
+    /* a5..h5 */ ~0, ~0, ~0, ~0, ~0, ~0, ~0, ~0,
+    /* a6..h6 */ ~0, ~0, ~0, ~0, ~0, ~0, ~0, ~0,
+    /* a7..h7 */ ~0, ~0, ~0, ~0, ~0, ~0, ~0, ~0,
+    /* a8 */ ~CR_BQ,             /* b8 */ ~0, ~0, ~0,
+    /* e8 */ ~(CR_BK|CR_BQ),     /* f8 */ ~0, ~0,
+    /* h8 */ ~CR_BK
+};
+
+uint64_t board_key_after(const Board *b, Move m) {
+    Color  us   = b->side;
+    Color  them = us ^ 1;
+    Square from = MOVE_FROM(m);
+    Square to   = MOVE_TO(m);
+    MoveType mt = MOVE_TYPE(m);
+
+    uint64_t h = b->hash;
+
+    /* 1. Remove old castle + EP keys (XOR off, since they were XORed on) */
+    h ^= ZKEYS.castle[b->castle];
+    if (b->ep_sq != NO_SQ) h ^= ZKEYS.ep[b->ep_sq & 7];
+
+    /* 2-3. Castle rights change (apply mask).  We compute the new
+     * castle rights and XOR on the new key.  make_move does the
+     * same with `b->castle &= castle_mask[from] & castle_mask[to]`. */
+    int new_castle = b->castle & board_castle_mask[from] & board_castle_mask[to];
+    h ^= ZKEYS.castle[new_castle];
+
+    /* 4. Remove captured piece (regular capture or EP) */
+    if (mt == MT_CAPTURE || mt >= MT_N_PROMO_CAP) {
+        Piece cap = b->mailbox[to];
+        h ^= ZKEYS.piece[them][piece_type(cap)][to];
+    } else if (mt == MT_EP) {
+        Square ep_cap = (us == WHITE) ? (Square)(to - 8) : (Square)(to + 8);
+        h ^= ZKEYS.piece[them][PAWN][ep_cap];
+    }
+
+    /* 5. Move piece (or promotion) */
+    if (mt >= MT_N_PROMO) {
+        /* Promotion: remove pawn from `from`, add promoted piece at `to` */
+        h ^= ZKEYS.piece[us][PAWN][from];
+        PieceType promo = MOVE_PROMO_PT(m);
+        h ^= ZKEYS.piece[us][promo][to];
+    } else {
+        /* Normal move: remove piece from `from`, add at `to` */
+        Piece moving = b->mailbox[from];
+        PieceType pt = piece_type(moving);
+        h ^= ZKEYS.piece[us][pt][from];
+        h ^= ZKEYS.piece[us][pt][to];
+    }
+
+    /* 6. Castling rook move (king-side or queen-side) */
+    if (mt == MT_KCASTLE) {
+        Square rf = (us == WHITE) ? H1 : H8;
+        Square rt = (us == WHITE) ? F1 : F8;
+        h ^= ZKEYS.piece[us][ROOK][rf];
+        h ^= ZKEYS.piece[us][ROOK][rt];
+    } else if (mt == MT_QCASTLE) {
+        Square rf = (us == WHITE) ? A1 : A8;
+        Square rt = (us == WHITE) ? D1 : D8;
+        h ^= ZKEYS.piece[us][ROOK][rf];
+        h ^= ZKEYS.piece[us][ROOK][rt];
+    }
+
+    /* 7. New EP square (double pawn push only) */
+    if (mt == MT_DPUSH) {
+        int ep_sq = (us == WHITE) ? (int)(to - 8) : (int)(to + 8);
+        h ^= ZKEYS.ep[ep_sq & 7];
+    }
+
+    /* 8. Side to move */
+    h ^= ZKEYS.black_to_move;
+
+    return h;
 }

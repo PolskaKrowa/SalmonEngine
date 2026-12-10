@@ -1,0 +1,178 @@
+# SalmonBot configuration — lichess-bot-devs/lichess-bot compatible.
+#
+# The schema, key names and semantics follow upstream config.yml.default
+# (token / engine / online_moves / challenge / correspondence / greeting /
+# matchmaking).  This file covers the lichess-bot-compatible part only;
+# the SalmonNet network settings live in the master's GUI / salmonnet.yml
+# (see the note at the bottom).  Keys this bot does not implement (local
+# syzygy/gaviota TBs, overrides) are parsed tolerantly and ignored.
+
+token: "xxxxxxxxxxxxxxxx"          # Lichess OAuth2 token (bot:play,
+                                   # challenge:accept, challenge:decline).
+url: "https://lichess.org/"        # Lichess base URL.
+
+engine:                            # Engine settings.
+  dir: "../build-avx512/src"      # Directory containing the engine binary
+  name: "engine"                  # Engine binary name
+  working_dir: ""                  # Directory where the engine reads/writes files.
+  protocol: "uci"                  # "uci" (xboard/homemade not supported)
+  ponder: false                    # salmonengine has no ponder support.
+
+  polyglot:                        # Offline polyglot opening book (.bin files).
+    enabled: false                 # Set true and list your book files below.
+    book:
+      standard:
+        - engines/book1.bin
+    min_weight: 1                 # Skip book moves below this weight.
+    selection: "weighted_random"   # weighted_random | uniform_random | best_move
+    max_depth: 20                  # Use the book for this many plies.
+    normalization: "none"          # none | sum | max
+
+  draw_or_resign:
+    resign_enabled: false          # Whether the bot should resign.
+    resign_score: -1000            # Resign at/below this score (cp).
+    resign_for_egtb_minus_two: true # Resign when online_egtb says wdl -2.
+    resign_moves: 3                # Consecutive bad scores before resigning.
+    offer_draw_enabled: true       # Whether to offer/accept draws.
+    offer_draw_score: 0            # |score| at/below which to offer a draw.
+    offer_draw_for_egtb_zero: true # Offer/accept draw when egtb says wdl 0.
+    offer_draw_moves: 10           # Consecutive drawish scores required.
+    offer_draw_pieces: 10          # Max pieces on board to offer a draw.
+
+  online_moves:
+    max_out_of_book_moves: 10      # Stop online opening books after N misses.
+    max_retries: 2                 # Retries for online book requests.
+    # max_depth: 10                # Plies to take from online books (default: all).
+    chessdb_book:                  # chessdb.cn opening book.
+      enabled: true                # <- the headline feature: opening moves
+      min_time: 20                 # Only with at least this time left (s).
+      max_time: 10800              # Only if starting clock <= this (s).
+      move_quality: "best"         # all | good | best (best: querypv, needs
+                                   # min_depth; good: querybest; all: query)
+      min_depth: 20                # For move_quality "best".
+    lichess_cloud_analysis:        # lichess.org/api/cloud-eval (deprecated by
+      enabled: false               # lichess, but still answered).
+      min_time: 20
+      max_time: 10800
+      move_quality: "best"         # good | best
+      max_score_difference: 50     # For "good": cp window vs best move.
+      min_depth: 20
+      min_knodes: 0
+    lichess_opening_explorer:      # explorer.lichess.ovh (token-authenticated).
+      enabled: false
+      min_time: 20
+      max_time: 10800
+      source: "lichess"            # lichess | masters | player
+      player_name: ""              # For source "player".
+      sort: "winrate"              # winrate | games_played
+      min_games: 10
+    online_egtb:                   # Online endgame tablebase.
+      enabled: true
+      min_time: 20
+      max_time: 10800
+      max_pieces: 8                # Only with <= this many pieces.
+      source: "lichess"            # lichess | chessdb
+      move_quality: "best"         # best | suggest
+
+  # lichess_bot_tbs:               # Local syzygy/gaviota TBs: NOT supported by
+  #   ...                          # SalmonBot (use online_egtb instead).
+
+  uci_options:                     # Sent to the engine (Threads/Hash/OwnBook
+    Move Overhead: 100             # are honoured; salmonengine ignores the rest).
+    Threads: 1
+    Hash: 64
+    OwnBook: false
+  #   go_commands:
+  #     depth: 5                   # Fixed-depth searches instead of clocks.
+  #     nodes: 1
+  #     movetime: 1000
+
+abort_time: 30                     # Abort the game after this many idle seconds.
+fake_think_time: false             # Pretend to think (upstream formula).
+rate_limiting_delay: 0             # ms to wait after sending a move.
+move_overhead: 2000                # Safety overhead for clock games (ms).
+max_takebacks_accepted: 0          # Takeback offers to accept per game.
+quit_after_all_games_finish: false # Ctrl-C waits for running games.
+
+correspondence:
+  move_time: 60                    # Seconds per move in correspondence games.
+  checkin_period: 300              # Re-scan ongoing games every N seconds.
+  disconnect_time: 150             # Idle seconds before dropping a corr game.
+
+challenge:
+  concurrency: 2                   # Account-wide concurrent games (the mesh
+                                   # splits them across both machines).
+  games_reserved_for_humans: 0
+  sort_by: "first"                  # best | first
+  preference: "none"               # none | human | bot
+  accept_bot: true
+  only_bot: false
+  max_increment: 20
+  min_increment: 0
+  max_base: 1800
+  min_base: 0
+  max_days: 14
+  min_days: 1
+  variants:
+    - standard
+  time_controls:
+    - bullet
+    - blitz
+    - rapid
+    - classical
+  modes:
+    - casual
+    - rated
+# block_list: [user1, user2]
+# allow_list: [user3]
+# min_rating: 0
+# max_rating: 4000
+# rating_difference: 300
+# max_simultaneous_games_per_user: 5
+
+greeting:
+  hello: "Hi! I'm {me}. Good luck! Type !help for a list of commands I can respond to."
+  goodbye: "Good game!"
+  hello_spectators: "Hi! I'm {me}. Type !help for a list of commands I can respond to."
+  goodbye_spectators: "Thanks for watching!"
+
+matchmaking:
+  allow_matchmaking: false         # Challenge other bots when idle.
+  allow_during_games: false
+  challenge_variant: "random"
+  # Minutes to wait after the last game ended before a new challenge goes
+  # out (lichess drops an unanswered challenge after ~20s; it is cancelled
+  # and another opponent is tried at least 60s later).
+  challenge_timeout: 30
+  challenge_initial_time:
+    - 60
+    - 180
+  challenge_increment:
+    - 1
+    - 2
+  opponent_min_rating: 600
+  opponent_max_rating: 4000
+  opponent_rating_difference: 300
+  rating_preference: "none"
+  challenge_mode: "random"
+  # What to do when an opponent declines our challenge:
+  #   none   just log the decline
+  #   coarse skip that opponent for 24h
+  #   fine   skip that opponent for 24h (same as coarse for now)
+  challenge_filter: "none"
+
+# pgn_directory: "game_records"   # Save finished games as PGN files.
+# pgn_file_grouping: "game"
+
+# ──────────────────────────────────────────────────────────────────────
+# NOTE: there is no `salmon:` section anymore.
+#
+# The distributed-network settings (listen endpoint, network key,
+# authorised workers, heartbeats, per-worker limits) and the engine
+# book endpoints / coaching knobs are configured in the master's GUI
+# (SalmonNet Console) and stored in salmonnet.yml — see README.md.
+#
+#   salmonbot --master            run the network master with the GUI
+#   salmonbot --worker ...        run a worker (needs no config file at
+#                                 all; it receives everything from the
+#                                 master after authentication)

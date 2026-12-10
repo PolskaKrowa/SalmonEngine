@@ -755,7 +755,8 @@ int evaluate_w(const Board *b, const EvalWeights *w) {
             Bitboard bb = b->pieces[c][pt];
             while (bb) {
                 int sq  = bb_pop(&bb);
-                int psq = (c == WHITE) ? sq : (sq ^ 56);
+                /* PSTV2: visual-order tables — white reads sq^56, black reads sq */
+                int psq = (c == WHITE) ? (sq ^ 56) : sq;
                 c_mg += w->material_mg[pt] + w->pst_mg[pt][psq];
                 c_eg += w->material_eg[pt] + w->pst_eg[pt][psq];
             }

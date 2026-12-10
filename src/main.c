@@ -11,7 +11,9 @@
 
 #include "bitboard.h"
 #include "board.h"
+#include "eval.h"
 #include "search.h"
+#include "simd.h"
 #include "uci.h"
 #include <stdio.h>
 
@@ -23,6 +25,8 @@ int main(void) {
     /* One-time initialisation */
     bitboard_init();
     board_init();
+    eval_weights_init();  /* load compiled-default eval weights into EW */
+    simd_init();          /* build flat tables for the AVX2/AVX-512 kernels */
     search_init();
 
     /* Enter UCI command loop */

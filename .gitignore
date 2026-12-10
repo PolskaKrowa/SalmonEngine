@@ -23,4 +23,6 @@ config.log
 config.status
 engine
 tuna
-build-aux/
+salmonbot
+config.yml
+!bot/Makefilebuild-*/

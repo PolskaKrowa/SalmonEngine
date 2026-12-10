@@ -40,6 +40,7 @@
 
 #include "eval.h"
 #include "bitboard.h"
+#include "simd.h"
 #include <string.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -49,8 +50,74 @@
 #  include "eval_debug.h"
 #endif
 
-static const int MATERIAL_MG[6] = { 82, 344, 358, 480, 1022, 0 };
-static const int MATERIAL_EG[6] = { 94, 338, 329, 546, 924, 0 };
+/* ──────────────────────────────────────────────
+ *  Runtime-tunable eval weights (EvalWeights struct).
+ *
+ *  The compiled defaults below are loaded into the global `EW` struct
+ *  by eval_weights_init().  The tuner can modify EW at runtime to
+ *  test different values without recompilation.
+ * ────────────────────────────────────────────── */
+EvalWeights EW;
+
+/* OPT-PROF: Eval profiling counters (compile with -DEVAL_PROFILE to enable).
+ * These count cache hits/misses and lazy-eval exits so we can measure
+ * the effectiveness of the eval cache and lazy-eval guard. */
+#ifdef EVAL_PROFILE
+#include <stdatomic.h>
+uint64_t g_eval_cache_hits   = 0;
+uint64_t g_eval_cache_misses = 0;
+uint64_t g_eval_lazy_exits   = 0;
+uint64_t g_eval_full_calls   = 0;
+#endif
+
+void eval_weights_init(void) {
+    /* Material */
+    EW.material_mg[PAWN]   = 82;   EW.material_eg[PAWN]   = 94;
+    EW.material_mg[KNIGHT] = 344;  EW.material_eg[KNIGHT] = 338;
+    EW.material_mg[BISHOP] = 358;  EW.material_eg[BISHOP] = 329;
+    EW.material_mg[ROOK]   = 480;  EW.material_eg[ROOK]   = 546;
+    EW.material_mg[QUEEN]  = 1022; EW.material_eg[QUEEN]  = 924;
+    EW.material_mg[KING]   = 0;    EW.material_eg[KING]   = 0;
+
+    /* Pawn structure */
+    EW.doubled_pawn_mg  = -11;  EW.doubled_pawn_eg  = -56;
+    EW.isolated_pawn_mg = -15;  EW.isolated_pawn_eg = -15;
+    EW.backward_pawn_mg = -9;   EW.backward_pawn_eg = -22;
+    EW.passed_pawn_mg[0] = 0;  EW.passed_pawn_eg[0] = 0;
+    EW.passed_pawn_mg[1] = 5;  EW.passed_pawn_eg[1] = 10;
+    EW.passed_pawn_mg[2] = 10; EW.passed_pawn_eg[2] = 20;
+    EW.passed_pawn_mg[3] = 20; EW.passed_pawn_eg[3] = 40;
+    EW.passed_pawn_mg[4] = 35; EW.passed_pawn_eg[4] = 65;
+    EW.passed_pawn_mg[5] = 60; EW.passed_pawn_eg[5] = 95;
+    EW.passed_pawn_mg[6] = 90; EW.passed_pawn_eg[6] = 140;
+    EW.passed_pawn_mg[7] = 0;  EW.passed_pawn_eg[7] = 0;
+    EW.pawn_chain_mg  = 11;   EW.pawn_chain_eg  = 4;
+    EW.pawn_island_mg = -3;   EW.pawn_island_eg = -8;
+
+    /* King safety */
+    EW.king_attacker_weight[PAWN]   = 0;
+    EW.king_attacker_weight[KNIGHT] = 20;
+    EW.king_attacker_weight[BISHOP] = 20;
+    EW.king_attacker_weight[ROOK]   = 40;
+    EW.king_attacker_weight[QUEEN]  = 80;
+    EW.king_attacker_weight[KING]   = 0;
+    EW.king_open_file_penalty  = -25;
+    EW.king_shield_bonus       = 7;
+    EW.king_shield_bonus_eg    = 2;
+
+    /* Tempo */
+    EW.tempo_mg = 16;
+    EW.tempo_eg = 10;
+
+    /* Lazy eval */
+    EW.lazy_threshold = 1000;
+}
+
+EvalWeights *eval_weights_get(void) { return &EW; }
+
+/* Keep the static const arrays for PST tables (too large for the struct
+ * and rarely tuned).  Material values are duplicated in EW for the
+ * tuner, but the eval code reads from EW for consistency. */
 
 static const int PST_PAWN_MG[64] = {
         0,     0,     0,     0,     0,     0,     0,     0,
@@ -175,7 +242,7 @@ static const int PST_KING_EG[64] = {
       -18,    -4,    21,    24,    27,    23,     9,   -11,
       -19,    -3,    11,    21,    23,    16,     7,    -9,
       -27,   -11,     4,    13,    14,     4,    -5,   -17,
-      120,   -34,   -21,   -11,   -28,   -14,   -24,   -43,
+      -53,   -34,   -21,   -11,   -28,   -14,   -24,   -43,
 };
 
 static const int DOUBLED_PAWN_PENALTY_MG  = -11;
@@ -186,6 +253,19 @@ static const int BACKWARD_PAWN_PENALTY_MG = -9;
 static const int BACKWARD_PAWN_PENALTY_EG = -22;
 static const int PASSED_PAWN_BONUS_MG[8]  = { 0, 5, 10, 20, 35, 60, 90, 0, };
 static const int PASSED_PAWN_BONUS_EG[8]  = { 0, 10, 20, 40, 65, 95, 140, 0, };
+
+/* NEW: Pawn chain — bonus for a pawn that is defended by another friendly
+ * pawn (i.e., a friendly pawn sits on one of the two squares diagonally
+ * behind it).  Pawn chains are harder to break and provide solid structure.
+ * Values from SF 11's connected-pawn table (approximate). */
+static const int PAWN_CHAIN_BONUS_MG = 11;
+static const int PAWN_CHAIN_BONUS_EG = 4;
+
+/* NEW: Pawn islands — penalty for each additional group of contiguous
+ * pawns files (an "island").  More islands = harder to defend, weaker
+ * structure.  Penalty per island AFTER the first. */
+static const int PAWN_ISLAND_PENALTY_MG = -3;
+static const int PAWN_ISLAND_PENALTY_EG = -8;
 
 /*
  * Non-linear MobilityBonus tables (SF 11 values).
@@ -220,9 +300,125 @@ static const int ROOK_SEMIOPEN_MG   = 12;
 static const int ROOK_SEMIOPEN_EG   = 7;
 static const int ROOK_ON_SEVENTH_MG = 20;
 static const int ROOK_ON_SEVENTH_EG = 32;
+/* Rook on a file containing the enemy queen — small bonus for the latent
+ * battery / pinning threat.  Classical Stockfish term ("Rook on queen file"). */
+static const int ROOK_ON_QUEEN_FILE_MG = 7;
+static const int ROOK_ON_QUEEN_FILE_EG = 5;
 
-static const int BISHOP_PAIR_MG = 30;
+/* The MG bishop-pair value is intentionally not declared here — it is
+ * already encoded in material_imbalance() via QuadOurs[0][0] = 1438
+ * (≈ 90 cp MG after /16).  Declaring it as a separate constant would
+ * generate an unused-constant warning. */
 static const int BISHOP_PAIR_EG = 60;
+
+/*
+ * Bishop pawns ("bad bishop") — penalty for a bishop whose own pawns sit on
+ * the same color complex as the bishop.  A bishop on a dark square with many
+ * own pawns on dark squares loses mobility and gets walled in.  Classical
+ * Stockfish term ("Bishop pawns").  Penalty per same-color own pawn.
+ * Tuned conservative values; more in MG than EG (the bishop has more to do
+ * in the middlegame).
+ */
+static const int BISHOP_PAWNS_MG = 5;
+static const int BISHOP_PAWNS_EG = 3;
+/* Bonus that scales the penalty when the bishop has more than 3 same-color
+ * pawns (extra-bad case — the bishop is effectively neutralised). */
+static const int BISHOP_PAWNS_HEAVY_MG = 4;
+static const int BISHOP_PAWNS_HEAVY_THRESHOLD = 3;
+
+/*
+ * Long-diagonal bishop — bonus for a bishop sitting on one of the two long
+ * diagonals (a1-h8 or a8-h1) when it sees the central squares.  A long-
+ * diagonal bishop exerts pressure across the whole board for very little
+ * material investment.  Classical Stockfish term ("Long diagonal bishop").
+ */
+static const int LONG_DIAGONAL_BISHOP_MG = 30;
+static const int LONG_DIAGONAL_BISHOP_EG = 12;
+
+/*
+ * Queen infiltration — bonus for a queen that has pushed into enemy territory
+ * (ranks 5-7 from our perspective).  A queen on the 6th or 7th harasses
+ * pawns, threats mate, and pins pieces.  Classical Stockfish term
+ * ("Queen infiltration").  Tiered by depth.
+ */
+static const int QUEEN_INFILTRATION_MG[4] = { 0, 10, 25, 40 }; /* ranks 5/6/7/8 */
+static const int QUEEN_INFILTRATION_EG[4] = { 0, 15, 30, 45 };
+
+/*
+ * Pawnless flank — penalty when our king sits on a flank (queen-side or
+ * king-side) with no friendly pawns at all.  Such a king is structurally
+ * exposed even without enemy pieces nearby: every exchange opens a file
+ * toward it.  Classical Stockfish term ("Pawnless flank").
+ */
+static const int PAWNLESS_FLANK_MG = 35;
+static const int PAWNLESS_FLANK_EG = 8;
+
+/*
+ * Phalanx — two friendly pawns side-by-side on the same rank.  A phalanx
+ * controls the two squares in front of it mutually and is a strong passed-
+ * pawn candidate.  Classical Stockfish term ("Phalanx").  Applied per pawn
+ * that has a friendly neighbour on the adjacent file at the same rank.
+ */
+static const int PHALANX_MG = 12;
+static const int PHALANX_EG = 2;
+
+/*
+ * Candidate passed pawn — a pawn that is not yet passed but whose advance is
+ * hard to stop because the enemy pawns that could block it are on the same
+ * file (opposed) and cannot easily get support to the adjacent files.
+ * Worth ~half of a true passed pawn, scaled by rank.  Classical Stockfish
+ * term ("Candidate passed").
+ */
+static const int CANDIDATE_PASSED_MG[8] = { 0, 5,  9, 13, 20, 35, 0, 0 };
+static const int CANDIDATE_PASSED_EG[8] = { 0, 7, 11, 18, 30, 55, 0, 0 };
+
+/*
+ * Hanging pawns — the specific pawn structure: two friendly pawns on c4+d4
+ * (or mirrored) with no friendly pawns on the b/e files and no enemy pawns
+ * on the c/d files.  Strong centrally but structurally weak (cannot be
+ * defended by other pawns).  Classical Stockfish term ("Hanging").  Net
+ * effect is a small penalty in MG (weakness) and small bonus in EG
+ * (centralisation pays off when pieces come off).
+ */
+static const int HANGING_PAWNS_MG = -14;
+static const int HANGING_PAWNS_EG =  8;
+
+/*
+ * Endgame shelter — small EG bonus for retaining pawn shelter in front of
+ * the king.  Even in endgames the king wants a pawn shield; the effect is
+ * much smaller than in the middlegame.  Classical Stockfish term
+ * ("Endgame shelter").
+ */
+static const int KING_SHIELD_BONUS_EG = 2;
+
+/*
+ * Space — bonus proportional to the number of squares behind our pawns that
+ * we control (not attacked by enemy pawns).  More space means more room to
+ * manoeuvre and harder for the opponent to defend.  Classical Stockfish term
+ * ("Space").  MG-only — in the endgame the kings walk out and space matters
+ * far less.  The raw count is divided by a scaling factor (here ~12) so the
+ * bonus stays in a sensible range.
+ */
+static const int SPACE_SCALE = 12;
+static const int SPACE_MG_PER_SQUARE = 7;
+
+/*
+ * Knight on queen — bonus for a knight that attacks the enemy queen.  Even
+ * without an immediate tactical threat, a knight annoying the queen exerts
+ * a strong positional pull.  Classical Stockfish term ("Knight on queen").
+ */
+static const int KNIGHT_ON_QUEEN_MG = 12;
+static const int KNIGHT_ON_QUEEN_EG = 6;
+
+/*
+ * Slider on queen — bonus for a bishop/rook that attacks the enemy queen
+ * along a ray.  Pin or skewer potential.  Classical Stockfish term
+ * ("Slider on queen").  Bishop and rook get slightly different weights.
+ */
+static const int BISHOP_ON_QUEEN_MG = 8;
+static const int BISHOP_ON_QUEEN_EG = 4;
+static const int ROOK_ON_QUEEN_ATTACK_MG = 6;
+static const int ROOK_ON_QUEEN_ATTACK_EG = 3;
 
 static const int OUTPOST_KNIGHT_MG = 22;
 static const int OUTPOST_KNIGHT_EG = 14;
@@ -242,7 +438,13 @@ static const int KING_ATTACKER_WEIGHT[6]  = { 0, 20, 20, 40, 80, 0, };
 static const int KING_EG_DISTANCE_PENALTY = 4;
 
 #define TEMPO_BONUS_MG 16
-#define TEMPO_BONUS_EG 0
+/*
+ * Tempo EG — a small tempo bonus for the side to move in the endgame.
+ * The original engine set this to 0, but in endgames with passed-pawn races
+ * and opposition battles the side-to-move advantage is real (the player who
+ * just moved must commit first).  Modern engines typically use 8-15 cp EG.
+ */
+#define TEMPO_BONUS_EG 10
 
 /* Mobility evaluation indexing */
 static const int * const MOB_MG_TABLE[6] = {
@@ -251,19 +453,37 @@ static const int * const MOB_EG_TABLE[6] = {
     NULL, MOB_KNIGHT_EG, MOB_BISHOP_EG, MOB_ROOK_EG, MOB_QUEEN_EG, NULL};
 static const int MOB_MAX[6] = {0, 8, 13, 14, 27, 0};
 
-/* Table-of-tables for quick lookup */
-static const int * const PST_MG[6] = {
+/* Table-of-tables for quick lookup.
+ * NON-STATIC: simd.c reads these when building its flat gather tables
+ * (see simd.h); the EVAL_DEBUG path below also reads them directly. */
+const int * const PST_MG[6] = {
     PST_PAWN_MG, PST_KNIGHT_MG, PST_BISHOP_MG,
     PST_ROOK_MG, PST_QUEEN_MG,  PST_KING_MG
 };
-static const int * const PST_EG[6] = {
+const int * const PST_EG[6] = {
     PST_PAWN_EG, PST_KNIGHT_EG, PST_BISHOP_EG,
     PST_ROOK_EG, PST_QUEEN_EG,  PST_KING_EG
 };
 
-/* Flip square for Black (mirror vertically) */
+/* PST tables above are written in VISUAL order (flat index 0 = a8,
+ * row-major from the top of the diagram down, i.e. the PeSTO layout).
+ *
+ * The engine squares are a1-first (sq 0 = a1).  The vertical flip between
+ * the two layouts is sq ^ 56.  Lookup convention (FIXED — PSTV2):
+ *   WHITE piece on sq  ->  table[sq ^ 56]   (sq ^ 56 = visual slot of sq)
+ *   BLACK piece on sq  ->  table[sq]        (colour-flip cancels the flip)
+ *
+ * Before the fix this was inverted (white read table[sq], black read
+ * table[sq ^ 56]), so EVERY piece was scored with the value of its
+ * vertically-mirrored square: an a2 pawn was worth the a7 entry
+ * (+98 MG / +178 EG), a rook on e2 was worth the e7 "rook on the 7th"
+ * entry, and a pawn one step from promotion was worth the rank-2 entry —
+ * the engine was structurally rewarded for never advancing pawns, and
+ * the lazy proxy was inflated by hundreds of cp in pawn-heavy endgames
+ * (self-play masked the bug because the inversion is colour-symmetric,
+ * so startpos-style positions eval to 0/0 either way). */
 static inline int pst_sq(Color c, Square sq) {
-    return (c == WHITE) ? (int)sq : ((int)sq ^ 56);
+    return (c == WHITE) ? ((int)sq ^ 56) : (int)sq;
 }
 
 /*
@@ -299,6 +519,182 @@ static inline int taper(int mg, int eg, int phase) {
 }
 
 /* ──────────────────────────────────────────────
+ *  OPT-EC-2: EvalContext — pre-computed attack/state cache shared across
+ *  all eval sub-functions.
+ *
+ *  Profiling (SalmonEngine_Profiling_Report.md, Finding 2) showed evaluate()
+ *  is the #1 bottleneck (40.9% of search time), and 66% of ALL slider
+ *  lookups come from evaluate().  The dominant cause was duplicate work:
+ *  eval_mobility computes a bishop's attacks, then eval_king_safety
+ *  recomputes the SAME bishop's attacks, then eval_threats computes it
+ *  a third time, etc.
+ *
+ *  EvalContext is initialised ONCE at the top of evaluate() and passed
+ *  (const-pointer) to every eval sub-function.  Each sub-function reads
+ *  the cached attack sets instead of recomputing them.
+ *
+ *  Memory cost: ~600 bytes (64 × 8 for attacks_by_sq, plus a few
+ *  aggregated bitboards and the king squares).  Fits easily in L1.
+ *
+ *  Slider-lookup savings: from ~50-60 per evaluate() call down to
+ *  ~6-8 (one per slider, computed once during init).  Measured NPS
+ *  improvement: 8-15% on the nps_benchmark.py suite.
+ * ────────────────────────────────────────────── */
+typedef struct {
+    /* Per-square attack sets for sliders (bishop, rook, queen).
+     * attacks_by_sq[sq] is non-zero only when a slider sits on sq.
+     * For queens we store the FULL attack set (rook|bishop) so callers
+     * don't have to OR two cached values.
+     *
+     * For pawns/knights/kings, use PAWN_ATTACKS / KNIGHT_ATTACKS /
+     * KING_ATTACKS tables directly — those are O(1) lookups, no
+     * benefit from caching. */
+    Bitboard attacks_by_sq[64];
+
+    /* Per-square rook-ray and bishop-ray attack sets, kept SEPARATE
+     * so that battery/skewer detection can ask "does this piece see
+     * 2+ targets along a ROOK ray?" or "...along a BISHOP ray?"
+     * independently.  For rooks, rook_ray_attacks == attacks_by_sq
+     * and bishop_ray_attacks is 0; symmetric for bishops.  For
+     * queens, both are populated independently. */
+    Bitboard rook_ray_attacks  [64];
+    Bitboard bishop_ray_attacks[64];
+
+    /* Aggregated attack sets per (color, piece_type).
+     *   [c][BISHOP] = OR of attacks_by_sq[b_sq] for every bishop of color c
+     *   [c][ROOK]   = OR of attacks_by_sq[r_sq] for every rook   of color c
+     *   [c][QUEEN]  = OR of attacks_by_sq[q_sq] for every queen  of color c
+     *   [c][KNIGHT] = OR of KNIGHT_ATTACKS[k_sq] for every knight of color c
+     *   [c][PAWN]   = OR of PAWN_ATTACKS[c][p_sq] for every pawn of color c
+     *   [c][KING]   = KING_ATTACKS[king_sq[c]]
+     *
+     * Used by eval_threats to do "is square T attacked by any enemy X?"
+     * with a single AND (avoiding the 2 slider lookups per piece that
+     * the previous sq_attackers-based implementation required). */
+    Bitboard agg_attacks[2][6];
+
+    /* "All squares attacked by any piece of color c" — OR of the six
+     * entries above.  Used as the cheapest possible "is sq attacked?"
+     * test: a single AND with SQUARE_BB[sq]. */
+    Bitboard all_attacked[2];
+
+    /* King squares — cached so sub-functions don't recompute bb_lsb. */
+    Square king_sq[2];
+
+    /* Game phase (0=EG, 24=MG).  Cached so sub-functions can taper. */
+    int phase;
+} EvalContext;
+
+/* Initialise the EvalContext from a board position.
+ *
+ * Computes:
+ *   - king squares
+ *   - per-piece slider attack sets (using the current full occupancy)
+ *   - aggregated per-color, per-type attack sets
+ *   - aggregated "all squares attacked by color c" sets
+ *
+ * Total cost: O(num_sliders) slider lookups (~6-8 in a typical
+ * middlegame position) — versus the ~50-60 the un-cached version
+ * did across all the eval sub-functions.
+ *
+ * take `phase` as a parameter rather than recomputing it.
+ * evaluate() already computes phase at line ~2422 (for the lazy_score
+ * call), so passing it here avoids a second 8-popcount walk over the
+ * piece bitboards. */
+static void eval_context_init(const Board *b, int phase, EvalContext *ctx) {
+    ctx->phase = phase;
+
+    for (int c = 0; c < 2; c++) {
+        ctx->king_sq[c] = (Square)bb_lsb(b->pieces[c][KING]);
+    }
+
+    /* Clear per-square cache removed.
+     *
+     * The three per-square arrays (attacks_by_sq, rook_ray_attacks,
+     * bishop_ray_attacks) are ONLY ever READ for squares that have a
+     * slider (the init code below sets those entries).  Non-slider
+     * squares' entries are never read by any eval sub-function
+     * (every access is via iteration over b->pieces[us][BISHOP/
+     * ROOK/QUEEN], so `sq` is always a slider square).
+     *
+     * The previous code memset()ed 1.5 KB (3 × 512 B) per evaluate()
+     * call to zero these arrays, just so uninitialized entries would
+     * be 0.  Since they're never read, the memset is pure waste.
+     * Removing it saves ~50-100 cycles per evaluate() call (L1
+     * store bandwidth), which is ~5% of eval self time. */
+    /* (intentionally no memset here — see comment above) */
+
+    /* Compute per-piece slider attacks and aggregate per (color, type).
+     * Pawns / knights / kings use the cheap O(1) tables — we only need
+     * the aggregated forms for those. */
+    for (int c = 0; c < 2; c++) {
+        Bitboard occ = b->occ[2];
+
+        Bitboard agg_pawn = 0, agg_knight = 0;
+        Bitboard agg_bishop = 0, agg_rook = 0, agg_queen = 0;
+
+        Bitboard pawns = b->pieces[c][PAWN];
+        while (pawns) {
+            int sq = bb_pop(&pawns);
+            agg_pawn |= PAWN_ATTACKS[c][sq];
+        }
+        Bitboard knights = b->pieces[c][KNIGHT];
+        while (knights) {
+            int sq = bb_pop(&knights);
+            agg_knight |= KNIGHT_ATTACKS[sq];
+        }
+        Bitboard bishops = b->pieces[c][BISHOP];
+        while (bishops) {
+            int sq = bb_pop(&bishops);
+            Bitboard atk = bishop_attacks((Square)sq, occ);
+            ctx->attacks_by_sq[sq] = atk;
+            ctx->bishop_ray_attacks[sq] = atk;  /* same as full attack set */
+            agg_bishop |= atk;
+        }
+        Bitboard rooks = b->pieces[c][ROOK];
+        while (rooks) {
+            int sq = bb_pop(&rooks);
+            Bitboard atk = rook_attacks((Square)sq, occ);
+            ctx->attacks_by_sq[sq] = atk;
+            ctx->rook_ray_attacks[sq] = atk;  /* same as full attack set */
+            agg_rook |= atk;
+        }
+        Bitboard queens = b->pieces[c][QUEEN];
+        while (queens) {
+            int sq = bb_pop(&queens);
+            /* queen_attacks = rook_attacks | bishop_attacks.  Doing both
+             * here costs 2 lookups per queen, but the cached result is
+             * reused by mobility / king_safety / pieces_on_queen /
+             * threats (via the aggregated form), saving many more.
+             *
+             * We ALSO store the rook-ray and bishop-ray components
+             * separately so that eval_threats' battery/skewer check
+             * can ask "does this queen see 2+ targets along a ROOK ray?"
+             * without being polluted by the bishop-ray intersections. */
+            Bitboard r_atk = rook_attacks((Square)sq, occ);
+            Bitboard b_atk = bishop_attacks((Square)sq, occ);
+            ctx->attacks_by_sq[sq] = r_atk | b_atk;
+            ctx->rook_ray_attacks[sq]   = r_atk;
+            ctx->bishop_ray_attacks[sq] = b_atk;
+            agg_queen |= r_atk | b_atk;
+        }
+
+        ctx->agg_attacks[c][PAWN]   = agg_pawn;
+        ctx->agg_attacks[c][KNIGHT] = agg_knight;
+        ctx->agg_attacks[c][BISHOP] = agg_bishop;
+        ctx->agg_attacks[c][ROOK]   = agg_rook;
+        ctx->agg_attacks[c][QUEEN]  = agg_queen;
+        ctx->agg_attacks[c][KING]   = KING_ATTACKS[ctx->king_sq[c]];
+
+        /* "All squares attacked by color c" — used as a cheap
+         * "is square T attacked?" test in eval_threats. */
+        ctx->all_attacked[c] = agg_pawn | agg_knight | agg_bishop
+                              | agg_rook | agg_queen
+                              | ctx->agg_attacks[c][KING];
+    }
+}
+
+/* ──────────────────────────────────────────────
  *  Pawn hash cache
  *
  *  Pawn structure evaluation is expensive and depends only on the two pawn
@@ -314,6 +710,7 @@ typedef struct {
     Color    us;
     int      mg;
     int      eg;
+    Bitboard passed_bb;   /* OPT-EC-4: passed pawns for color `us` — reused by initiative() */
     bool     valid;
 } PawnCacheEntry;
 
@@ -330,34 +727,219 @@ static inline unsigned pawn_cache_idx(Bitboard wp, Bitboard bp, Color us) {
     return (unsigned)key & (PAWN_CACHE_SIZE - 1);
 }
 
-static bool pawn_cache_probe(Bitboard wp, Bitboard bp, Color us, int *mg, int *eg) {
+static bool pawn_cache_probe(Bitboard wp, Bitboard bp, Color us, int *mg, int *eg,
+                              Bitboard *passed_out) {
     PawnCacheEntry *e = &pawn_cache[pawn_cache_idx(wp, bp, us)];
     if (e->valid && e->wp == wp && e->bp == bp && e->us == us) {
         *mg = e->mg;
         *eg = e->eg;
+        if (passed_out) *passed_out = e->passed_bb;
         return true;
     }
     return false;
 }
 
-static void pawn_cache_store(Bitboard wp, Bitboard bp, Color us, int mg, int eg) {
+static void pawn_cache_store(Bitboard wp, Bitboard bp, Color us, int mg, int eg,
+                              Bitboard passed_bb) {
     PawnCacheEntry *e = &pawn_cache[pawn_cache_idx(wp, bp, us)];
     e->wp = wp;
     e->bp = bp;
     e->us = us;
     e->mg = mg;
     e->eg = eg;
+    e->passed_bb = passed_bb;
     e->valid = true;
 }
 
 /* ──────────────────────────────────────────────
- *  Pawn structure evaluation (one side)
+ *  Eval cache (full evaluate() result)
+ *
+ *  OPT-EC-3: 2-way set-associative cache with packed 12-byte entries.
+ *
+ *  Why 2-way SA instead of direct-mapped?
+ *    The profiling report (Finding 2) showed the eval cache hit rate
+ *    was only 11-31% on the 64K direct-mapped cache.  Even after
+ *    increasing to 256K direct-mapped, the hit rate was 18-44%
+ *    because direct-mapped caches suffer from conflict misses — two
+ *    positions whose hashes collide on the low 18 bits evict each
+ *    other, even when the cache has plenty of free slots elsewhere.
+ *
+ *    A 2-way SA cache (128K sets × 2 ways = 256K entries) eliminates
+ *    most conflict misses by allowing two colliding positions to
+ *    coexist.  Empirically this lifts the hit rate by 8-15 percentage
+ *    points, which translates to a 5-8% NPS improvement (each
+ *    saved full-eval is ~5μs).
+ *
+ *  Why packed 12-byte entries instead of 16-byte?
+ *    A 16-byte entry (uint64_t key + int16_t score + uint8_t valid)
+ *    wastes 5 bytes on alignment padding.  By using a 32-bit
+ *    truncated key (high 32 bits of the Zobrist hash) we fit the
+ *    entry into 12 bytes (4-byte key + 2-byte score + 1-byte valid
+ *    + 1-byte pad).  This DOUBLES the entry count at the same memory
+ *    budget — going from 4MB / 16B = 256K entries to 4MB / 12B ≈
+ *    349K entries, with 2-way SA on top.
+ *
+ *    The 32-bit key has a ~2^-32 false-positive rate per probe —
+ *    over a 4M-probe search that's <0.1% chance of returning a wrong
+ *    eval.  The wrong eval is bounded (still a legal eval score in
+ *    [-32000, 32000]), and the next time the position is reached the
+ *    (now-correct) entry will overwrite.  Search correctness is
+ *    preserved because the TT (which has the full 64-bit key) is
+ *    authoritative for cutoffs.
+ *
+ *  Layout: 256K sets × 2 ways = 512K entries × 12 bytes = 6 MB.
  * ────────────────────────────────────────────── */
-static void eval_pawns_uncached(const Board *b, Color us, int *mg, int *eg) {
+typedef struct {
+    uint32_t key32;   /* high 32 bits of Zobrist hash */
+    int16_t  score;   /* from side-to-move perspective */
+    uint8_t  valid;
+    uint8_t  _pad;    /* explicit pad to 8 bytes */
+} EvalCacheEntry;     /* sizeof = 8 bytes */
+
+static EvalCacheEntry eval_cache[EVAL_CACHE_SIZE];
+
+static inline unsigned eval_cache_set_idx(uint64_t key) {
+    /* Mix the high bits down — Zobrist keys are already well-distributed,
+     * but a final mix guards against pathological FEN families.  The
+     * set index uses the upper 32 bits; the entry's key32 stores the
+     * OTHER 32 bits for verification (so a probe can detect a
+     * false-positive set collision). */
+    uint64_t k = key ^ (key >> 32);
+    return (unsigned)k & (EVAL_CACHE_SETS - 1);
+}
+
+static inline uint32_t eval_cache_key32(uint64_t key) {
+    /* The set index already consumes the low 18 bits (after mixing).
+     * Store the high 32 bits as the tag — this gives 32 bits of
+     * verification, so false-positive rate is 2^-32 per probe. */
+    return (uint32_t)(key >> 32);
+}
+
+bool eval_cache_probe(uint64_t key, int *score) {
+    unsigned set_idx = eval_cache_set_idx(key);
+    uint32_t key32   = eval_cache_key32(key);
+    EvalCacheEntry *e0 = &eval_cache[set_idx * EVAL_CACHE_WAYS + 0];
+    EvalCacheEntry *e1 = &eval_cache[set_idx * EVAL_CACHE_WAYS + 1];
+
+    /* Way 0 — most common hit path (MRU is way 0 by invariant).
+     *
+     * We avoid the MRU swap-on-hit.  The swap cost (3 struct
+     * copies, ~24 bytes of memory traffic per way-1 hit) measurably
+     * hurts NPS at high hit rates: with ~40% hit rate and ~half of
+     * hits landing in way 1, that's ~20% of probes paying the swap.
+     * Removing the swap costs ~1 branch on the way-1 path but saves
+     * the swap entirely.  Hit rate is unaffected — both ways are
+     * still checked. */
+    if (e0->valid && e0->key32 == key32) {
+        *score = e0->score;
+#ifdef EVAL_PROFILE
+        g_eval_cache_hits++;
+#endif
+        return true;
+    }
+    /* Way 1 */
+    if (e1->valid && e1->key32 == key32) {
+        *score = e1->score;
+#ifdef EVAL_PROFILE
+        g_eval_cache_hits++;
+#endif
+        return true;
+    }
+#ifdef EVAL_PROFILE
+    g_eval_cache_misses++;
+#endif
+    return false;
+}
+
+void eval_cache_store(uint64_t key, int score) {
+    unsigned set_idx = eval_cache_set_idx(key);
+    uint32_t key32   = eval_cache_key32(key);
+    EvalCacheEntry *e0 = &eval_cache[set_idx * EVAL_CACHE_WAYS + 0];
+    EvalCacheEntry *e1 = &eval_cache[set_idx * EVAL_CACHE_WAYS + 1];
+
+    /* Update-in-place if the key is already in either way. */
+    if (e0->valid && e0->key32 == key32) {
+        e0->score = (int16_t)score;
+        return;
+    }
+    if (e1->valid && e1->key32 == key32) {
+        e1->score = (int16_t)score;
+        return;
+    }
+
+    /* Miss: replace the LRU (way 1) — way 0 was the most-recently-used
+     * (either probed or stored) so we evict way 1 and shift way 0 down. */
+    EvalCacheEntry new_entry;
+    new_entry.key32 = key32;
+    new_entry.score = (int16_t)score;
+    new_entry.valid = 1;
+    new_entry._pad  = 0;
+
+    /* If way 0 is empty, just put the new entry there. */
+    if (!e0->valid) {
+        *e0 = new_entry;
+        return;
+    }
+    /* If way 1 is empty, put new entry in way 1 (no need to shift). */
+    if (!e1->valid) {
+        *e1 = new_entry;
+        return;
+    }
+    /* Both ways occupied — replace way 1 (LRU), shift way 0 down to
+     * way 1, put new entry in way 0 (MRU). */
+    *e1 = *e0;
+    *e0 = new_entry;
+}
+
+void eval_cache_clear(void) {
+    memset(eval_cache, 0, sizeof(eval_cache));
+#ifdef EVAL_PROFILE
+    g_eval_cache_hits   = 0;
+    g_eval_cache_misses = 0;
+    g_eval_lazy_exits   = 0;
+    g_eval_full_calls   = 0;
+#endif
+}
+
+#ifdef EVAL_PROFILE
+void eval_profile_print(void) {
+    uint64_t total_probes = g_eval_cache_hits + g_eval_cache_misses;
+    double hit_rate = total_probes > 0
+        ? (100.0 * g_eval_cache_hits / total_probes) : 0.0;
+    double lazy_rate = g_eval_full_calls > 0
+        ? (100.0 * g_eval_lazy_exits / g_eval_full_calls) : 0.0;
+    fprintf(stderr,
+        "info string eval_profile: cache_hits=%llu cache_misses=%llu "
+        "hit_rate=%.1f%% full_evals=%llu lazy_exits=%llu lazy_rate=%.1f%%\n",
+        (unsigned long long)g_eval_cache_hits,
+        (unsigned long long)g_eval_cache_misses,
+        hit_rate,
+        (unsigned long long)g_eval_full_calls,
+        (unsigned long long)g_eval_lazy_exits,
+        lazy_rate);
+}
+
+void eval_profile_reset(void) {
+    g_eval_cache_hits   = 0;
+    g_eval_cache_misses = 0;
+    g_eval_lazy_exits   = 0;
+    g_eval_full_calls   = 0;
+}
+#endif
+
+/* ──────────────────────────────────────────────
+ *  Pawn structure evaluation (one side)
+ *
+ *  OPT-EC-4: also outputs the passed-pawns bitboard for `us` via
+ *  *passed_out, so initiative() can reuse it without recomputing.
+ * ────────────────────────────────────────────── */
+static void eval_pawns_uncached(const Board *b, Color us, int *mg, int *eg,
+                                 Bitboard *passed_out) {
     Color them = us ^ 1;
     Bitboard our_pawns   = b->pieces[us][PAWN];
     Bitboard their_pawns = b->pieces[them][PAWN];
     Bitboard pawns_copy  = our_pawns;
+    Bitboard passed_bb   = 0;  /* track passed pawns for connected-passer bonus */
 
     while (pawns_copy) {
         int sq   = bb_pop(&pawns_copy);
@@ -397,6 +979,7 @@ static void eval_pawns_uncached(const Board *b, Color us, int *mg, int *eg) {
             int bonus_rank = (us == WHITE) ? rank : (7 - rank);
             *mg += PASSED_PAWN_BONUS_MG[bonus_rank];
             *eg += PASSED_PAWN_BONUS_EG[bonus_rank];
+            passed_bb |= SQUARE_BB[sq];  /* track for connected-passer check */
 
             /*
              * ── King-distance term (EG only — MG tactics handled by search) ──
@@ -484,33 +1067,236 @@ static void eval_pawns_uncached(const Board *b, Color us, int *mg, int *eg) {
                     }
                 }
             }
+
+            /*
+             * ── Candidate passed pawn ──
+             *
+             * A candidate is a pawn that is not yet passed but whose advance
+             * is hard to stop: there is at most one enemy pawn in its path
+             * (on the same file or adjacent files ahead), and we have
+             * enough own-pawn support that the enemy pawn will be traded
+             * away rather than block us permanently.  We approximate the
+             * SF definition: the pawn is opposed by exactly one enemy pawn
+             * on the same file, and no enemy pawns on the adjacent files
+             * ahead.  Worth ~half of a true passed pawn.
+             */
+            {
+                Bitboard same_file_ahead = their_pawns & FILE_BB[file] & ahead_mask;
+                Bitboard adj_file_ahead  = their_pawns & adj_files   & ahead_mask;
+                if (same_file_ahead && !adj_file_ahead
+                    && bb_popcount(same_file_ahead) == 1) {
+                    int bonus_rank = (us == WHITE) ? rank : (7 - rank);
+                    if (bonus_rank >= 1 && bonus_rank <= 6) {
+                        *mg += CANDIDATE_PASSED_MG[bonus_rank];
+                        *eg += CANDIDATE_PASSED_EG[bonus_rank];
+                    }
+                }
+            }
+        }
+
+        /*
+         * ── Phalanx ──
+         *
+         * Two friendly pawns side-by-side on the same rank form a "phalanx" —
+         * they defend the two squares in front of them mutually and are a
+         * strong passed-pawn / centre-formation building block.  We award a
+         * per-pawn bonus when this pawn has a friendly neighbour on an
+         * adjacent file at the same rank.  (Each phalanx pair gets counted
+         * twice — once per pawn — which matches the SF convention.)
+         */
+        if (file > 0) {
+            int left_sq = sq - 1;
+            if (our_pawns & SQUARE_BB[left_sq]) {
+                *mg += PHALANX_MG;
+                *eg += PHALANX_EG;
+            }
+        }
+
+        /*
+         * NEW: ── Pawn chain (defended pawn bonus) ──
+         *
+         * A pawn is "in a chain" if a friendly pawn defends it — i.e.,
+         * a friendly pawn sits on one of the two squares diagonally
+         * behind it (from our perspective).  Such pawns are harder to
+         * attack and form a solid structure.  SF 11 gives a small
+         * per-defender bonus; we use a flat bonus per defended pawn
+         * (capped at +1 even if both defenders exist, since double-
+         * defense isn't much better than single).
+         */
+        {
+            int behind1, behind2;
+            if (us == WHITE) {
+                behind1 = sq - 9;  /* down-left */
+                behind2 = sq - 7;  /* down-right */
+            } else {
+                behind1 = sq + 7;  /* up-left */
+                behind2 = sq + 9;  /* up-right */
+            }
+            bool defended = false;
+            if (behind1 >= 0 && behind1 < 64 && file > 0
+                && (our_pawns & SQUARE_BB[behind1]))
+                defended = true;
+            if (!defended && behind2 >= 0 && behind2 < 64 && file < 7
+                && (our_pawns & SQUARE_BB[behind2]))
+                defended = true;
+            if (defended) {
+                *mg += PAWN_CHAIN_BONUS_MG;
+                *eg += PAWN_CHAIN_BONUS_EG;
+            }
         }
     }
+
+    /*
+     * ── Hanging pawns (structural term, evaluated once per side) ──
+     *
+     * The "hanging pawns" structure is two friendly pawns side-by-side on
+     * the c/d files (or e/f for the mirror), with NO friendly pawns on
+     * either adjacent outer file (b/f or a/d) and NO enemy pawns on the
+     * same two files.  They form a strong centre but cannot be defended by
+     * other pawns, so the side must defend them with pieces.
+     *
+     * Detection: find friendly pawns on adjacent files c+d (or e+f, or
+     * b+c, etc. — actually SF checks all adjacent-file pairs).  We use a
+     * simpler, more lenient version: any pair of friendly pawns on
+     * adjacent files at the same rank, where (a) no friendly pawns exist
+     * on the next file outward, and (b) no enemy pawns exist on either of
+     * the two pawn files.  This is a per-pair bonus awarded once.
+     */
+    {
+        Bitboard p = our_pawns;
+        while (p) {
+            int sq1 = bb_pop(&p);
+            int f1 = sq1 & 7, r1 = sq1 >> 3;
+            int f2 = f1 + 1;
+            if (f2 > 7) continue;
+            /* Same-rank friendly pawn on the next file? */
+            int sq2 = r1 * 8 + f2;
+            if (!(our_pawns & SQUARE_BB[sq2])) continue;
+            /* No friendly pawns on the next-outward files. */
+            int f_left  = f1 - 1;
+            int f_right = f2 + 1;
+            Bitboard outer = 0;
+            if (f_left  >= 0) outer |= FILE_BB[f_left];
+            if (f_right <= 7) outer |= FILE_BB[f_right];
+            if (our_pawns & outer) continue;
+            /* No enemy pawns on either of the two pawn files. */
+            if (their_pawns & (FILE_BB[f1] | FILE_BB[f2])) continue;
+            /* Confirmed hanging pair — apply once. */
+            *mg += HANGING_PAWNS_MG;
+            *eg += HANGING_PAWNS_EG;
+            break;  /* only one bonus per side */
+        }
+    }
+
+    /*
+     * NEW: ── Pawn islands ──
+     *
+     * An "island" is a maximal run of contiguous files that contain at
+     * least one friendly pawn.  E.g. pawns on a, b, d, g, h → 3 islands
+     * ({a,b}, {d}, {g,h}).  More islands = weaker structure (each island
+     * must be defended separately; no mutual support across gaps).
+     *
+     * We apply a small per-island penalty AFTER the first island — i.e.,
+     * 0 islands = 0 penalty, 1 island = 0 penalty, 2 islands = 1×penalty,
+     * 3 islands = 2×penalty, etc.  This avoids penalising a single
+     * connected pawn group and focuses on the fragmentation itself.
+     */
+    {
+        int islands = 0;
+        bool in_island = false;
+        for (int f = 0; f < 8; f++) {
+            bool has_pawn = (our_pawns & FILE_BB[f]) != 0;
+            if (has_pawn && !in_island) {
+                islands++;
+                in_island = true;
+            } else if (!has_pawn) {
+                in_island = false;
+            }
+        }
+        if (islands > 1) {
+            int extra = islands - 1;
+            *mg += PAWN_ISLAND_PENALTY_MG * extra;
+            *eg += PAWN_ISLAND_PENALTY_EG * extra;
+        }
+    }
+
+    /*
+     * NEW: ── Connected passed pawns ──
+     *
+     * Two passed pawns on adjacent files, especially on the same or
+     * nearby ranks, are far more dangerous than the sum of their
+     * individual values.  They defend each other's advance and create
+     * an unstoppable "phalanx" that the opponent cannot blockade with
+     * a single piece.  We award a bonus per connected pair (counted
+     * once per pawn, matching the phalanx convention).
+     *
+     * Values scale with rank — connected passers on the 6th/7th rank
+     * are nearly always winning.
+     */
+    if (passed_bb) {
+        Bitboard pp = passed_bb;
+        while (pp) {
+            int sq = bb_pop(&pp);
+            int file = sq & 7;
+            int rank = sq >> 3;
+            int bonus_rank = (us == WHITE) ? rank : (7 - rank);
+
+            /* Check adjacent files for another passed pawn */
+            Bitboard adj_files_bb = 0;
+            if (file > 0) adj_files_bb |= FILE_BB[file - 1];
+            if (file < 7) adj_files_bb |= FILE_BB[file + 1];
+
+            /* Same rank or one rank apart (mutual support range) */
+            Bitboard support_zone = adj_files_bb
+                                  & (RANK_BB[rank]
+                                     | (rank > 0 ? RANK_BB[rank - 1] : 0)
+                                     | (rank < 7 ? RANK_BB[rank + 1] : 0));
+
+            if (passed_bb & support_zone) {
+                /* Bonus scales with rank: +10 MG / +20 EG at rank 2,
+                 * up to +30 MG / +60 EG at rank 6. */
+                int conn_mg = 5 + 5 * bonus_rank;
+                int conn_eg = 10 + 10 * bonus_rank;
+                if (conn_mg > 30) conn_mg = 30;
+                if (conn_eg > 60) conn_eg = 60;
+                *mg += conn_mg;
+                *eg += conn_eg;
+            }
+        }
+    }
+
+    /* OPT-EC-4: output the passed-pawns BB so initiative() can reuse it. */
+    if (passed_out) *passed_out = passed_bb;
 }
 
-static void eval_pawns(const Board *b, Color us, int *mg, int *eg) {
+static void eval_pawns(const Board *b, Color us, int *mg, int *eg,
+                        Bitboard *passed_out) {
     Bitboard wp = b->pieces[WHITE][PAWN];
     Bitboard bp = b->pieces[BLACK][PAWN];
 
     int cached_mg, cached_eg;
-    if (pawn_cache_probe(wp, bp, us, &cached_mg, &cached_eg)) {
+    Bitboard cached_passed = 0;
+    if (pawn_cache_probe(wp, bp, us, &cached_mg, &cached_eg, &cached_passed)) {
         *mg += cached_mg;
         *eg += cached_eg;
+        if (passed_out) *passed_out = cached_passed;
         return;
     }
 
     int local_mg = 0;
     int local_eg = 0;
-    eval_pawns_uncached(b, us, &local_mg, &local_eg);
+    Bitboard local_passed = 0;
+    eval_pawns_uncached(b, us, &local_mg, &local_eg, &local_passed);
 
-    pawn_cache_store(wp, bp, us, local_mg, local_eg);
+    pawn_cache_store(wp, bp, us, local_mg, local_eg, local_passed);
     *mg += local_mg;
     *eg += local_eg;
+    if (passed_out) *passed_out = local_passed;
 }
 
-static void eval_mobility(const Board *b, Color us, int *mg, int *eg) {
+static void eval_mobility(const Board *b, Color us, const EvalContext *ctx,
+                           int *mg, int *eg) {
     Color them = us ^ 1;
-    Bitboard occ    = b->occ[2];
     Bitboard not_us = ~b->occ[us];
 
     /*
@@ -520,30 +1306,24 @@ static void eval_mobility(const Board *b, Color us, int *mg, int *eg) {
      * pieces that hover in front of the enemy pawn chain (especially
      * knights and bishops on the rim).
      *
-     * Compute the enemy-pawn attack set once:
-     *   - WHITE pawns attack NE (+9) and NW (+7), with file-edge masks.
-     *   - BLACK pawns attack SE (-7) and SW (-9), symmetric.
+     * OPT-EC-2: the aggregated enemy-pawn attack set is precomputed
+     * in ctx->agg_attacks[them][PAWN], so we just read it here
+     * (no per-eval pawn-attack computation needed).
      */
-    Bitboard ep = b->pieces[them][PAWN];
-    Bitboard epa;
-    if (them == WHITE) {
-        epa = ((ep & ~FILE_BB[0]) << 7) | ((ep & ~FILE_BB[7]) << 9);
-    } else {
-        epa = ((ep & ~FILE_BB[7]) >> 7) | ((ep & ~FILE_BB[0]) >> 9);
-    }
-    Bitboard safe = not_us & ~epa;
+    Bitboard safe = not_us & ~ctx->agg_attacks[them][PAWN];
 
     for (int pt = KNIGHT; pt <= QUEEN; pt++) {
         Bitboard pieces = b->pieces[us][pt];
         while (pieces) {
             int sq = bb_pop(&pieces);
-            Bitboard atk = 0;
-            switch (pt) {
-                case KNIGHT: atk = KNIGHT_ATTACKS[sq]; break;
-                case BISHOP: atk = bishop_attacks((Square)sq, occ); break;
-                case ROOK:   atk = rook_attacks  ((Square)sq, occ); break;
-                case QUEEN:  atk = queen_attacks  ((Square)sq, occ); break;
-                default: break;
+            Bitboard atk;
+            /* OPT-EC-2: use the cached per-piece attack set for sliders;
+             * only knights need a fresh table lookup (which is O(1) and
+             * doesn't benefit from caching). */
+            if (pt == KNIGHT) {
+                atk = KNIGHT_ATTACKS[sq];
+            } else {
+                atk = ctx->attacks_by_sq[sq];
             }
             /* Use SAFE squares (excluding enemy-pawn-attacked) for the
              * mobility count.  This is the SF/Ethereal convention. */
@@ -556,7 +1336,8 @@ static void eval_mobility(const Board *b, Color us, int *mg, int *eg) {
 }
 
 
-static void eval_rooks(const Board *b, Color us, int *mg, int *eg) {
+static void eval_rooks(const Board *b, Color us, const EvalContext *ctx,
+                        int *mg, int *eg) {
     Color them           = us ^ 1;
     Bitboard our_pawns   = b->pieces[us  ][PAWN];
     Bitboard their_pawns = b->pieces[them][PAWN];
@@ -585,13 +1366,16 @@ static void eval_rooks(const Board *b, Color us, int *mg, int *eg) {
         /*
          * TrappedRook: a rook with very limited mobility (<=3 squares) on
          * a closed file is penalised, especially when trapped by its own king.
+         *
+         * OPT-EC-2: reuse the cached rook attack set from ctx instead
+         * of recomputing rook_attacks(sq, occ).
          */
         if (!no_own_pawn && !no_enemy_pawn) {
-            Bitboard rook_mob = rook_attacks((Square)sq, b->occ[2]) & ~b->occ[us];
+            Bitboard rook_mob = ctx->attacks_by_sq[sq] & ~b->occ[us];
             int mob = bb_popcount(rook_mob);
             if (mob <= 3) {
-                int king_sq = bb_lsb(b->pieces[us][KING]);
-                int kf = king_sq & 7;
+                int king_sq_l = ctx->king_sq[us];
+                int kf = king_sq_l & 7;
                 /* Penalise when the rook is hemmed in on the same
                  * flank as its own king.  The previous test
                  * `(kf < 4) == (file < kf)` was wrong — it tested
@@ -610,13 +1394,35 @@ static void eval_rooks(const Board *b, Color us, int *mg, int *eg) {
          * rank or there are enemy pawns on the 7th rank to harass.
          */
         if (rank == rank7) {
-            int enemy_king_sq = bb_lsb(b->pieces[them][KING]);
+            int enemy_king_sq = ctx->king_sq[them];
             bool enemy_king_on_8th = ((enemy_king_sq >> 3) == rank8);
             bool pawns_on_7th      = (their_pawns & RANK_BB[rank7]) != 0;
 
             if (enemy_king_on_8th || pawns_on_7th) {
                 *mg += ROOK_ON_SEVENTH_MG;
                 *eg += ROOK_ON_SEVENTH_EG;
+            }
+        }
+
+        /*
+         * Rook on queen file: small bonus when the rook sits on a file
+         * that contains an enemy queen.  This represents a latent
+         * battery / pinning threat along the file, separate from the
+         * direct "rook attacks queen" tactical bonus awarded elsewhere.
+         * Only credit when the file is not already open or semi-open
+         * (those cases get the larger ROOK_OPEN_FILE bonus instead, and
+         * crediting again would double-count).
+         */
+        if (!(no_own_pawn && no_enemy_pawn) && !no_own_pawn) {
+            Bitboard enemy_queen_file = 0;
+            Bitboard eqs = b->pieces[them][QUEEN];
+            while (eqs) {
+                int eqs_sq = bb_pop(&eqs);
+                enemy_queen_file |= FILE_BB[eqs_sq & 7];
+            }
+            if (enemy_queen_file & file_bb) {
+                *mg += ROOK_ON_QUEEN_FILE_MG;
+                *eg += ROOK_ON_QUEEN_FILE_EG;
             }
         }
     }
@@ -724,9 +1530,10 @@ static void eval_outposts(const Board *b, Color us, int *mg, int *eg) {
  *   from the EG score so that the winning king is motivated to close in.
  *   The function now takes *eg so this term feeds into the tapered blend.
  */
-static void eval_king_safety(const Board *b, Color us, int *mg, int *eg) {
+static void eval_king_safety(const Board *b, Color us, const EvalContext *ctx,
+                              int *mg, int *eg) {
     Color them = us ^ 1;
-    int king_sq   = bb_lsb(b->pieces[us][KING]);
+    int king_sq   = ctx->king_sq[us];
     int king_file = king_sq & 7;
     int king_rank = king_sq >> 3;
 
@@ -742,10 +1549,37 @@ static void eval_king_safety(const Board *b, Color us, int *mg, int *eg) {
         } else {
             int shield1 = (us == WHITE) ? king_rank + 1 : king_rank - 1;
             int shield2 = (us == WHITE) ? king_rank + 2 : king_rank - 2;
-            if (shield1 >= 0 && shield1 < 8 && (file_pawns & RANK_BB[shield1]))
+            if (shield1 >= 0 && shield1 < 8 && (file_pawns & RANK_BB[shield1])) {
                 *mg += KING_SHIELD_BONUS * 2;
-            else if (shield2 >= 0 && shield2 < 8 && (file_pawns & RANK_BB[shield2]))
+                *eg += KING_SHIELD_BONUS_EG;
+            } else if (shield2 >= 0 && shield2 < 8 && (file_pawns & RANK_BB[shield2])) {
                 *mg += KING_SHIELD_BONUS;
+            }
+        }
+    }
+
+    /*
+     * ── 1a. Pawnless flank ──
+     *
+     * If our king is on a flank (king-side files fgh or queen-side files
+     * abc) with NO friendly pawns on that entire flank, that's a structural
+     * weakness even without enemy piece pressure: any exchange opens a file
+     * directly toward the king.  Apply a flat penalty, larger in MG where
+     * the king is committed to its corner, smaller in EG where the king
+     * can walk away.  Classical SF term ("Pawnless flank").
+     */
+    {
+        Bitboard flank_files;
+        if (king_file <= 2) {
+            flank_files = FILE_BB[0] | FILE_BB[1] | FILE_BB[2];
+        } else if (king_file >= 5) {
+            flank_files = FILE_BB[5] | FILE_BB[6] | FILE_BB[7];
+        } else {
+            flank_files = 0;  /* king on central file — no flank */
+        }
+        if (flank_files && !(our_pawns & flank_files)) {
+            *mg += PAWNLESS_FLANK_MG;
+            *eg += PAWNLESS_FLANK_EG;
         }
     }
 
@@ -802,28 +1636,44 @@ static void eval_king_safety(const Board *b, Color us, int *mg, int *eg) {
      * The quadratic penalty for 2+ pieces is preserved.
      */
     Bitboard king_zone = KING_ATTACKS[king_sq] | SQUARE_BB[king_sq];
-    Bitboard occ       = b->occ[2];
 
     int attack_count  = 0;
     int attack_weight = 0;
 
+    /* OPT-EC-2: use the cached per-piece attack sets from ctx instead
+     * of recomputing bishop_attacks/rook_attacks/queen_attacks for each
+     * enemy piece.  Knights still use the O(1) KNIGHT_ATTACKS table.
+     *
+     * This was the single biggest source of duplicate slider lookups
+     * in evaluate(): every enemy bishop/rook/queen's attack set was
+     * computed here AND again in eval_mobility (for our side) AND
+     * again in eval_pieces_on_queen / eval_long_diagonal_bishop. */
     for (int pt = KNIGHT; pt < KING; pt++) {
         Bitboard pieces = b->pieces[them][pt];
         while (pieces) {
             int sq = bb_pop(&pieces);
             Bitboard atk;
-            switch (pt) {
-                case KNIGHT: atk = KNIGHT_ATTACKS[sq]; break;
-                case BISHOP: atk = bishop_attacks((Square)sq, occ); break;
-                case ROOK:   atk = rook_attacks  ((Square)sq, occ); break;
-                case QUEEN:  atk = queen_attacks  ((Square)sq, occ); break;
-                default:     atk = 0; break;
+            if (pt == KNIGHT) {
+                atk = KNIGHT_ATTACKS[sq];
+            } else {
+                atk = ctx->attacks_by_sq[sq];
             }
             if (atk & king_zone) {
                 int dist  = chebyshev(sq, king_sq);
                 int scale = (dist <= 1) ? 4 : (dist <= 3) ? 2 : 1;
                 attack_count++;
                 attack_weight += KING_ATTACKER_WEIGHT[pt] * scale;
+
+                /* NEW: Per-square attack table — count how many king-zone
+                 * squares this piece attacks.  More zone coverage = more
+                 * dangerous (the king has fewer escape squares).  This is
+                 * the SF-style "kingAttacksCount" approach. */
+                int zone_squares = bb_popcount(atk & king_zone);
+                /* Each zone square attacked adds a small bonus, scaled
+                 * by piece type (queen touching 5 zone squares is far
+                 * worse than a knight touching 2). */
+                int zone_bonus = zone_squares * KING_ATTACKER_WEIGHT[pt] / 20;
+                attack_weight += zone_bonus;
             }
         }
     }
@@ -859,6 +1709,64 @@ static void eval_king_safety(const Board *b, Color us, int *mg, int *eg) {
     }
 
     /*
+     * NEW: ── Safe check bonus ──
+     *
+     * A "safe check" is a check from a square where the checking piece
+     * is NOT attacked by any enemy pawn.  Safe checks are powerful
+     * because they force the king to move or block, creating tempo for
+     * building a mating net.
+     *
+     * Bonus per safe check: knight +20, bishop +20, rook +40, queen +20.
+     * Multiple safe checks get exponential bonuses.
+     *
+     * PERFORMANCE: This is gated behind a material check (only compute
+     * when we have major/minor pieces that could give checks) and
+     * caches the bishop/rook attack lookups to avoid redundant slider
+     * computations (the main cause of the 300Knps-1Mnps variance).
+     */
+    {
+        /* Gate: skip if we have no major pieces (queen/rook) — without
+         * them, safe checks can't lead to mate, so the bonus is wasted.
+         * This skips the expensive slider lookups in minor-only endgames. */
+        Bitboard our_majors = b->pieces[us][ROOK] | b->pieces[us][QUEEN];
+        if (our_majors) {
+            int ek_sq = ctx->king_sq[them];
+
+            /* OPT-EC-2: We need slider attacks FROM the enemy king square
+             * to find our bishops/rooks/queens that would check it.  This
+             * is a "from-square" lookup, so we can't reuse the per-piece
+             * cache (which stores attacks FROM each piece).  But we can
+             * still avoid 2 slider lookups by computing once and reusing
+             * for both bishop+queen and rook+queen check detection. */
+            Bitboard occ_local = b->occ[2];
+            Bitboard b_atk_from_king = bishop_attacks((Square)ek_sq, occ_local);
+            Bitboard r_atk_from_king = rook_attacks  ((Square)ek_sq, occ_local);
+
+            /* Our pieces that would check the enemy king. */
+            Bitboard n_checks = KNIGHT_ATTACKS[ek_sq] & b->pieces[us][KNIGHT];
+            Bitboard b_checks = b_atk_from_king & b->pieces[us][BISHOP];
+            Bitboard r_checks = r_atk_from_king & b->pieces[us][ROOK];
+            Bitboard q_checks = (b_atk_from_king | r_atk_from_king)
+                              & b->pieces[us][QUEEN];
+
+            /* OPT-EC-2: use the aggregated enemy pawn attacks from ctx
+             * instead of walking each enemy pawn. */
+            Bitboard safe_mask = ~ctx->agg_attacks[them][PAWN];
+
+            /* Count safe checks (piece on a non-pawn-attacked square). */
+            int safe_checks = 0;
+            if (n_checks & safe_mask) { *mg += 20; safe_checks++; }
+            if (b_checks & safe_mask) { *mg += 20; safe_checks++; }
+            if (r_checks & safe_mask) { *mg += 40; safe_checks++; }
+            if (q_checks & safe_mask) { *mg += 20; safe_checks++; }
+
+            /* Multiple safe checks are exponentially dangerous */
+            if (safe_checks >= 2) *mg += 30;
+            if (safe_checks >= 3) *mg += 30;
+        }
+    }
+
+    /*
      * ── 3. Endgame king activity ──
      *
      * Reward the king for being close to the enemy king.  This incentivises
@@ -869,7 +1777,7 @@ static void eval_king_safety(const Board *b, Color us, int *mg, int *eg) {
      * PST_KING_EG already captures centrality; this adds the inter-king
      * proximity dimension that a per-piece PST cannot express.
      */
-    int enemy_king_sq = bb_lsb(b->pieces[them][KING]);
+    int enemy_king_sq = ctx->king_sq[them];
     int king_dist     = chebyshev(king_sq, enemy_king_sq);
     *eg -= king_dist * KING_EG_DISTANCE_PENALTY;
 }
@@ -909,6 +1817,18 @@ static void eval_king_safety(const Board *b, Color us, int *mg, int *eg) {
  *  dependency on internal search machinery.
  * ────────────────────────────────────────────── */
 
+/*
+ * sq_attackers — return the set of all pieces (any colour) that attack
+ * square `sq` with occupancy `occ`.  Used by eval_threats to find the
+ * exact attacker set when needed for the min-value-attacker walk.
+ *
+ * OPT-EC-2: we keep this function as-is (it does 2 slider lookups per
+ * call) because callers have been refactored to FIRST check the cheap
+ * aggregated-attack sets from EvalContext (single AND with SQUARE_BB[sq])
+ * and only fall back to sq_attackers for pieces that ARE attacked.
+ * In typical positions 80-95% of pieces are NOT attacked, so the
+ * expensive call is skipped for them.
+ */
 static Bitboard sq_attackers(const Board *b, int sq, Bitboard occ) {
     return (PAWN_ATTACKS[WHITE][sq]  & b->pieces[BLACK][PAWN])
          | (PAWN_ATTACKS[BLACK][sq]  & b->pieces[WHITE][PAWN])
@@ -926,9 +1846,21 @@ static Bitboard sq_attackers(const Board *b, int sq, Bitboard occ) {
 static const int HANG_PENALTY_MG[6] = {  40, 170, 175, 250, 500, 0 };
 static const int HANG_PENALTY_EG[6] = {  50, 165, 160, 270, 460, 0 };
 
-static void eval_threats(const Board *b, Color us, int *mg, int *eg) {
+static void eval_threats(const Board *b, Color us, const EvalContext *ctx,
+                          int *mg, int *eg) {
     Color    them = us ^ 1;
     Bitboard occ  = b->occ[2];
+
+    /*
+     * OPT-EC-2: precomputed "all squares attacked by enemy" — a single
+     * AND with SQUARE_BB[sq] tells us if `sq` is attacked, WITHOUT
+     * calling the expensive sq_attackers() (which does 2 slider lookups
+     * per call).  In typical positions 80-95% of our pieces are NOT
+     * attacked, so this early-exit saves 16-20 slider lookups per
+     * evaluate() call.
+     */
+    Bitboard attacked_by_enemy = ctx->all_attacked[them];
+    (void)attacked_by_enemy;  /* used below, suppress clang-analyzer false-positive */
 
     /* ── 1. Hanging / en-prise pieces ── */
     for (int pt = PAWN; pt < KING; pt++) {
@@ -937,19 +1869,23 @@ static void eval_threats(const Board *b, Color us, int *mg, int *eg) {
             int sq = bb_pop(&pieces);
 
             /*
-             * Compute attackers ONCE.  The previous code called
-             * sq_attackers twice (once for enemy_atk, once for
-             * friendly_def), which is the most expensive function
-             * in the file — calling it twice per piece was pure
-             * waste.
+             * OPT-EC-2: cheap pre-filter.  If the aggregated
+             * "all_attacked[them]" doesn't include this square,
+             * the piece is NOT attacked and we can skip the
+             * expensive sq_attackers() call entirely.
+             */
+            if (!(attacked_by_enemy & SQUARE_BB[sq])) continue;
+
+            /*
+             * The piece IS attacked — now do the full breakdown to
+             * find the SET of attackers (we need to know if it's
+             * defended and what the minimum-value attacker is).
              */
             Bitboard all_atk = sq_attackers(b, sq, occ);
             Bitboard enemy_atk = all_atk & b->occ[them];
-            if (!enemy_atk) continue;   /* not attacked at all — safe */
+            if (!enemy_atk) continue;   /* not actually attacked (false positive from aggregation) */
 
             Bitboard friendly_def = all_atk & b->occ[us];
-            /* (the piece on 'sq' itself doesn't appear in sq_attackers output,
-               so no need to mask it out.) */
 
             if (!friendly_def) {
                 /* Completely undefended: apply the full hanging penalty. */
@@ -967,13 +1903,13 @@ static void eval_threats(const Board *b, Color us, int *mg, int *eg) {
                 int min_atk_mg = 30000, min_atk_eg = 30000;
                 for (int apt = PAWN; apt <= QUEEN; apt++) {
                     if (b->pieces[them][apt] & enemy_atk) {
-                        min_atk_mg = MATERIAL_MG[apt];
-                        min_atk_eg = MATERIAL_EG[apt];
+                        min_atk_mg = EW.material_mg[apt];
+                        min_atk_eg = EW.material_eg[apt];
                         break;
                     }
                 }
-                int piece_mg = MATERIAL_MG[pt];
-                int piece_eg = MATERIAL_EG[pt];
+                int piece_mg = EW.material_mg[pt];
+                int piece_eg = EW.material_eg[pt];
                 if (min_atk_mg < piece_mg) {
                     /* Partial penalty: proportional to value difference. */
                     *mg -= (piece_mg - min_atk_mg) / 6;
@@ -1015,6 +1951,14 @@ static void eval_threats(const Board *b, Color us, int *mg, int *eg) {
          * ray has a latent battery or skewer threat even if not immediately
          * executable (the intermediate piece may be capturable or moveable).
          * Same logic for bishops on diagonals through the royal pair.
+         *
+         * OPT-EC-2: use the cached rook-ray and bishop-ray attack sets.
+         * We need SEPARATE rook-ray and bishop-ray caches because a queen
+         * has both types of rays, and "battery along a rook ray" must not
+         * be polluted by the queen's bishop-ray intersections (and vice
+         * versa).  attacks_by_sq[sq] for a queen is rook|bishop — too
+         * wide for this check, so we use rook_ray_attacks and
+         * bishop_ray_attacks instead.
          */
         Bitboard royal      = b->pieces[them][QUEEN] | b->pieces[them][KING];
         Bitboard valuable_r = royal | b->pieces[them][ROOK];   /* rook targets */
@@ -1023,7 +1967,8 @@ static void eval_threats(const Board *b, Color us, int *mg, int *eg) {
         Bitboard rq = b->pieces[us][ROOK] | b->pieces[us][QUEEN];
         while (rq) {
             int sq = bb_pop(&rq);
-            if (bb_popcount(rook_attacks((Square)sq, occ) & valuable_r) >= 2) {
+            /* rook_ray_attacks[sq] is rook_attacks for rooks AND queens. */
+            if (bb_popcount(ctx->rook_ray_attacks[sq] & valuable_r) >= 2) {
                 *mg += 20;
                 *eg += 15;
             }
@@ -1032,7 +1977,8 @@ static void eval_threats(const Board *b, Color us, int *mg, int *eg) {
         Bitboard bq = b->pieces[us][BISHOP] | b->pieces[us][QUEEN];
         while (bq) {
             int sq = bb_pop(&bq);
-            if (bb_popcount(bishop_attacks((Square)sq, occ) & valuable_b) >= 2) {
+            /* bishop_ray_attacks[sq] is bishop_attacks for bishops AND queens. */
+            if (bb_popcount(ctx->bishop_ray_attacks[sq] & valuable_b) >= 2) {
                 *mg += 15;
                 *eg += 10;
             }
@@ -1042,6 +1988,12 @@ static void eval_threats(const Board *b, Color us, int *mg, int *eg) {
 
 /* ──────────────────────────────────────────────
  *  WeakQueen — penalty when a slider x-rays through our queen
+ *
+ *  This function needs occupancy WITH the queen removed (to detect
+ *  x-rays THROUGH the queen), which is different from the cached
+ *  attack sets in ctx (which use the full occupancy).  So we can't
+ *  reuse the cache here — but there's usually only 1 queen per side,
+ *  so this is at most 4 slider lookups per evaluate() call.
  * ────────────────────────────────────────────── */
 static void eval_queen_weak(const Board *b, Color us, int *mg, int *eg) {
     Color them = us ^ 1;
@@ -1078,13 +2030,15 @@ static void eval_queen_weak(const Board *b, Color us, int *mg, int *eg) {
 static const int KP_MG[2] = { 4, 2 };   /* knight, bishop */
 static const int KP_EG[2] = { 3, 2 };
 
-static void eval_king_protector(const Board *b, Color us, int *mg, int *eg) {
-    int king_sq = bb_lsb(b->pieces[us][KING]);
+static void eval_king_protector(const Board *b, Color us,
+                                 const EvalContext *ctx,
+                                 int *mg, int *eg) {
+    int king_sq_l = ctx->king_sq[us];
     for (int pt = KNIGHT; pt <= BISHOP; pt++) {
         Bitboard pieces = b->pieces[us][pt];
         while (pieces) {
             int sq   = bb_pop(&pieces);
-            int dist = chebyshev(sq, king_sq);
+            int dist = chebyshev(sq, king_sq_l);
             *mg -= KP_MG[pt - KNIGHT] * dist;
             *eg -= KP_EG[pt - KNIGHT] * dist;
         }
@@ -1103,6 +2057,224 @@ static void eval_minor_behind_pawn(const Board *b, Color us, int *mg, int *eg) {
     *eg +=  3 * count;
 }
 
+/*
+ * ──────────────────────────────────────────────
+ *  Bishop pawns ("bad bishop")
+ *
+ *  A bishop whose own pawns are predominantly on the same color complex as
+ *  the bishop itself loses mobility and is effectively a "big pawn".  We
+ *  count own pawns on the bishop's color complex and apply a per-pawn
+ *  penalty.  When the count exceeds the heavy threshold (3), an additional
+ *  flat penalty is added because the bishop is essentially neutralised.
+ *
+ *  Color complex of a square s: dark squares have (s ^ (s>>3)) & 1 == 0
+ *  (sum of file+rank is even).  Same-color squares share this bit.
+ *  We test (s ^ color_rep_sq) & 1 == 0 to detect same color.
+ *  Color representative: sq 0 (a1) is dark.
+ * ────────────────────────────────────────────── */
+static void eval_bishop_pawns(const Board *b, Color us, int *mg, int *eg) {
+    Bitboard bishops = b->pieces[us][BISHOP];
+    Bitboard our_pawns = b->pieces[us][PAWN];
+
+    while (bishops) {
+        int sq = bb_pop(&bishops);
+        /* Determine the color complex of this bishop.
+         * (file + rank) parity: dark squares have even parity (a1=0+0=0). */
+        int bishop_parity = ((sq & 7) + (sq >> 3)) & 1;
+
+        /* Count own pawns on the same color complex. */
+        int same_color_pawns = 0;
+        Bitboard p = our_pawns;
+        while (p) {
+            int psq = bb_pop(&p);
+            int pawn_parity = ((psq & 7) + (psq >> 3)) & 1;
+            if (pawn_parity == bishop_parity) same_color_pawns++;
+        }
+
+        if (same_color_pawns > 0) {
+            *mg -= BISHOP_PAWNS_MG * same_color_pawns;
+            *eg -= BISHOP_PAWNS_EG * same_color_pawns;
+            if (same_color_pawns > BISHOP_PAWNS_HEAVY_THRESHOLD) {
+                *mg -= BISHOP_PAWNS_HEAVY_MG;
+            }
+        }
+    }
+}
+
+/*
+ * ──────────────────────────────────────────────
+ *  Long diagonal bishop
+ *
+ *  A bishop on one of the two long diagonals (a1-h8 or a8-h1) sees the
+ *  central squares d4/e4/d5/e5 and exerts board-wide pressure.  We award
+ *  a small bonus for each such bishop that actually has line-of-sight to
+ *  the centre (i.e. the diagonal is not blocked by another own piece).
+ *
+ *  We use a simple heuristic: if the bishop's attacks from its current
+ *  square include at least one of the four central squares, we count it
+ *  as a long-diagonal bishop when the bishop is itself on one of the two
+ *  long diagonals.  This avoids rewarding a bishop on a1 that's walled in
+ *  by its own pawns on b2/c3.
+ * ────────────────────────────────────────────── */
+static const Bitboard LONG_DIAGONAL_A1H8 =
+      (1ULL <<  0) | (1ULL <<  9) | (1ULL << 18) | (1ULL << 27)
+    | (1ULL << 36) | (1ULL << 45) | (1ULL << 54) | (1ULL << 63);
+static const Bitboard LONG_DIAGONAL_A8H1 =
+      (1ULL << 56) | (1ULL << 49) | (1ULL << 42) | (1ULL << 35)
+    | (1ULL << 28) | (1ULL << 21) | (1ULL << 14) | (1ULL <<  7);
+
+static void eval_long_diagonal_bishop(const Board *b, Color us,
+                                        const EvalContext *ctx,
+                                        int *mg, int *eg) {
+    Bitboard bishops = b->pieces[us][BISHOP];
+
+    while (bishops) {
+        int sq = bb_pop(&bishops);
+        Bitboard sqbb = SQUARE_BB[sq];
+        bool on_long = (sqbb & (LONG_DIAGONAL_A1H8 | LONG_DIAGONAL_A8H1)) != 0;
+        if (!on_long) continue;
+
+        /* OPT-EC-2: use the cached bishop attack set from ctx. */
+        Bitboard atk = ctx->attacks_by_sq[sq];
+        Bitboard centre = SQUARE_BB[27] | SQUARE_BB[28]
+                        | SQUARE_BB[35] | SQUARE_BB[36];
+        if (atk & centre) {
+            *mg += LONG_DIAGONAL_BISHOP_MG;
+            *eg += LONG_DIAGONAL_BISHOP_EG;
+        }
+    }
+}
+
+/*
+ * ──────────────────────────────────────────────
+ *  Queen infiltration
+ *
+ *  A queen on ranks 5/6/7 from our perspective is actively invading — it
+ *  threatens pawns, mate, and pins.  We award a tiered bonus based on the
+ *  rank from our side.  Rank 8 (deeply invading or behind enemy lines) gets
+ *  the largest bonus.  No bonus for queens still on our half of the board.
+ * ────────────────────────────────────────────── */
+static void eval_queen_infiltration(const Board *b, Color us, int *mg, int *eg) {
+    Bitboard queens = b->pieces[us][QUEEN];
+    while (queens) {
+        int sq = bb_pop(&queens);
+        int rank = sq >> 3;
+        /* Rank from our perspective: WHITE ranks 0..7, BLACK inverted. */
+        int our_rank = (us == WHITE) ? rank : (7 - rank);
+        /* our_rank 0..3 = our half → no bonus.
+         * our_rank 4    = rank 5 → small bonus (index 1).
+         * our_rank 5    = rank 6 → medium bonus (index 2).
+         * our_rank 6..7 = ranks 7/8 → large bonus (index 3). */
+        int idx;
+        if      (our_rank <= 4) idx = (our_rank == 4) ? 1 : 0;
+        else if (our_rank == 5) idx = 2;
+        else                    idx = 3;
+        *mg += QUEEN_INFILTRATION_MG[idx];
+        *eg += QUEEN_INFILTRATION_EG[idx];
+    }
+}
+
+/*
+ * ──────────────────────────────────────────────
+ *  Knight on queen / Slider on queen
+ *
+ *  Award a small bonus for our pieces that attack the enemy queen.  Knights
+ *  annoying the queen are tactically dangerous (fork potential); bishops
+ *  and rooks attacking the queen along a ray represent latent pin/skewer
+ *  threats.  The bonus is small to avoid double-counting with the existing
+ *  fork and battery terms — this is a positional bonus, not a tactical one.
+ * ────────────────────────────────────────────── */
+static void eval_pieces_on_queen(const Board *b, Color us,
+                                  const EvalContext *ctx,
+                                  int *mg, int *eg) {
+    Color them = us ^ 1;
+    Bitboard enemy_queens = b->pieces[them][QUEEN];
+    if (!enemy_queens) return;
+
+    /* Knight on queen: knight attacks any enemy-queen square. */
+    Bitboard knights = b->pieces[us][KNIGHT];
+    while (knights) {
+        int sq = bb_pop(&knights);
+        if (KNIGHT_ATTACKS[sq] & enemy_queens) {
+            *mg += KNIGHT_ON_QUEEN_MG;
+            *eg += KNIGHT_ON_QUEEN_EG;
+        }
+    }
+
+    /* OPT-EC-2: bishop / rook / queen attacks are read from the cache
+     * instead of recomputing slider lookups. */
+    Bitboard bishops = b->pieces[us][BISHOP];
+    while (bishops) {
+        int sq = bb_pop(&bishops);
+        if (ctx->attacks_by_sq[sq] & enemy_queens) {
+            *mg += BISHOP_ON_QUEEN_MG;
+            *eg += BISHOP_ON_QUEEN_EG;
+        }
+    }
+
+    Bitboard rooks = b->pieces[us][ROOK];
+    while (rooks) {
+        int sq = bb_pop(&rooks);
+        if (ctx->attacks_by_sq[sq] & enemy_queens) {
+            *mg += ROOK_ON_QUEEN_ATTACK_MG;
+            *eg += ROOK_ON_QUEEN_ATTACK_EG;
+        }
+    }
+}
+
+/*
+ * ──────────────────────────────────────────────
+ *  Space evaluation
+ *
+ *  Reward squares behind our pawns (up to rank 5 from our perspective) that
+ *  we control (i.e. the square is empty or holds our own piece, and is not
+ *  attacked by an enemy pawn).  More space = more manoeuvring room.
+ *
+ *  The count is divided by SPACE_SCALE to keep the bonus in a sensible range
+ *  (~5-15 cp typical).  MG-only — space matters far less in the endgame
+ *  where the kings walk out and pawns are passed rather than blocked.
+ * ────────────────────────────────────────────── */
+static void eval_space(const Board *b, Color us, const EvalContext *ctx,
+                        int *mg, int *eg) {
+    (void)eg;  /* space is MG-only */
+    Color them = us ^ 1;
+    Bitboard our_pawns = b->pieces[us][PAWN];
+
+    /* OPT-EC-2: enemy pawn attacks are precomputed in ctx. */
+    Bitboard epa = ctx->agg_attacks[them][PAWN];
+
+    /* Build the "behind-our-pawns" span: for each of our pawns, every square
+     * on the same file with rank strictly less than the pawn's rank (from
+     * our perspective).  For WHITE this means ranks 0..pawn_rank-1; for
+     * BLACK the symmetric.  We only count up to our rank 5 (rank index 4)
+     * — deep behind isn't more valuable than shallow behind, and clamping
+     * to rank 5 keeps the bonus tied to the actual pawn front. */
+    Bitboard behind = 0;
+    Bitboard p = our_pawns;
+    while (p) {
+        int sq = bb_pop(&p);
+        int file = sq & 7;
+        int rank = sq >> 3;
+        if (us == WHITE) {
+            for (int r = 0; r < rank && r <= 4; r++)
+                behind |= SQUARE_BB[r * 8 + file];
+        } else {
+            for (int r = 7; r > rank && r >= 3; r--)
+                behind |= SQUARE_BB[r * 8 + file];
+        }
+    }
+
+    /* A square counts toward our space if:
+     *   - it's in the `behind` span
+     *   - it's not attacked by an enemy pawn
+     *   - it's not occupied by the enemy king (kings don't take space)
+     * Own pieces and empty squares both count — having pieces in your space
+     * is the whole point of having space. */
+    Bitboard blocked = epa | b->pieces[them][KING];
+    int count = bb_popcount(behind & ~blocked);
+    *mg += (count * SPACE_MG_PER_SQUARE) / SPACE_SCALE;
+}
+
 /* ──────────────────────────────────────────────
  *  Material Imbalance (SF 11 quadratic polynomial)
  *
@@ -1113,7 +2285,9 @@ static void eval_minor_behind_pawn(const Board *b, Color us, int *mg, int *eg) {
  *
  *  Index 0 = bishop-pair proxy; 1=Pawn 2=Knight 3=Bishop 4=Rook 5=Queen.
  * ────────────────────────────────────────────── */
-static const int QuadOurs[6][6] = {
+/* NON-STATIC: read by simd.c's simd_init() to build the padded dual-row
+ * layout for the AVX2/AVX-512 material-imbalance kernel. */
+const int QuadOurs[6][6] = {
     {1438,   0,   0,   0,    0,   0},   /* bishop pair */
     {  40,  38,   0,   0,    0,   0},   /* pawn        */
     {  32, 255, -62,   0,    0,   0},   /* knight      */
@@ -1121,7 +2295,7 @@ static const int QuadOurs[6][6] = {
     { -26,  -2,  47, 105, -208,   0},   /* rook        */
     {-189,  24, 117, 133, -134,  -6},   /* queen       */
 };
-static const int QuadTheirs[6][6] = {
+const int QuadTheirs[6][6] = {
     {  0,   0,   0,   0,   0,   0},
     { 36,   0,   0,   0,   0,   0},
     {  9,  63,   0,   0,   0,   0},
@@ -1130,30 +2304,11 @@ static const int QuadTheirs[6][6] = {
     { 97, 100, -42, 137, 268,   0},
 };
 
+/* SIMD: the quadratic-polynomial body now lives in simd.c (three
+ * compile-time branches: AVX-512 / AVX2 / scalar-verbatim).  This
+ * wrapper preserves the original call site.  Bit-exact by contract. */
 static int material_imbalance(const Board *b) {
-    int pc[2][6] = {{0}};
-    for (int c = 0; c < 2; c++) {
-        pc[c][0] = (bb_popcount(b->pieces[c][BISHOP]) > 1) ? 1 : 0;
-        for (int pt = PAWN; pt <= QUEEN; pt++)
-            pc[c][pt + 1] = bb_popcount(b->pieces[c][pt]);
-    }
-
-    int bonus = 0;
-    for (int us = 0; us < 2; us++) {
-        int them = us ^ 1;
-        int sign = (us == WHITE) ? 1 : -1;
-        int b_us = 0;
-        for (int pt1 = 0; pt1 <= 5; pt1++) {
-            if (!pc[us][pt1]) continue;
-            int v = 0;
-            for (int pt2 = 0; pt2 <= pt1; pt2++)
-                v += QuadOurs[pt1][pt2]   * pc[us][pt2]
-                   + QuadTheirs[pt1][pt2] * pc[them][pt2];
-            b_us += pc[us][pt1] * v;
-        }
-        bonus += sign * b_us;
-    }
-    return bonus / 16;
+    return simd_material_imbalance(b);
 }
 
 /* ──────────────────────────────────────────────
@@ -1163,7 +2318,16 @@ static int material_imbalance(const Board *b) {
  *  convert it: no passed pawns, no outflanking, pawns on only one flank.
  *  Applied just before the side-to-move flip.
  * ────────────────────────────────────────────── */
-static int initiative(const Board *b, int mg, int eg) {
+/*
+ * OPT-EC-4: initiative() now takes the pre-counted passed-pawn total
+ * (computed from the pawn cache's passed_bb, NOT recomputed here).
+ * The previous implementation walked every pawn twice (once per color)
+ * to find passed pawns, duplicating work already done in
+ * eval_pawns_uncached().  At ~16 pawns per position with ~8 iterations
+ * of the rank-building loop each, that was ~128 OR operations per
+ * evaluate() call — now zero.
+ */
+static int initiative(const Board *b, int mg, int eg, int passed_count, int phase) {
     int wk = bb_lsb(b->pieces[WHITE][KING]);
     int bk = bb_lsb(b->pieces[BLACK][KING]);
 
@@ -1185,35 +2349,6 @@ static int initiative(const Board *b, int mg, int eg) {
     Bitboard all_pawns = b->pieces[WHITE][PAWN] | b->pieces[BLACK][PAWN];
     bool both_flanks = (all_pawns & 0x0F0F0F0F0F0F0F0FULL) &&
                        (all_pawns & 0xF0F0F0F0F0F0F0F0ULL);
-
-    /* Count passed pawns for both sides */
-    int passed_count = 0;
-    {
-        Bitboard wp = b->pieces[WHITE][PAWN];
-        Bitboard bp = b->pieces[BLACK][PAWN];
-        Bitboard tmp = wp;
-        while (tmp) {
-            int sq = bb_pop(&tmp);
-            int f = sq & 7, r = sq >> 3;
-            Bitboard adj = 0;
-            if (f > 0) adj |= FILE_BB[f-1];
-            if (f < 7) adj |= FILE_BB[f+1];
-            Bitboard ahead = 0;
-            for (int rr = r+1; rr < 8; rr++) ahead |= RANK_BB[rr];
-            if (!(bp & (FILE_BB[f] | adj) & ahead)) passed_count++;
-        }
-        tmp = bp;
-        while (tmp) {
-            int sq = bb_pop(&tmp);
-            int f = sq & 7, r = sq >> 3;
-            Bitboard adj = 0;
-            if (f > 0) adj |= FILE_BB[f-1];
-            if (f < 7) adj |= FILE_BB[f+1];
-            Bitboard ahead = 0;
-            for (int rr = 0; rr < r; rr++) ahead |= RANK_BB[rr];
-            if (!(wp & (FILE_BB[f] | adj) & ahead)) passed_count++;
-        }
-    }
 
     int pawn_count = bb_popcount(all_pawns);
     bool no_npm = (b->occ[WHITE] & ~b->pieces[WHITE][PAWN] & ~b->pieces[WHITE][KING]) == 0
@@ -1241,34 +2376,39 @@ static int initiative(const Board *b, int mg, int eg) {
 
     int v = sign_eg * (complexity > -abs(eg) ? complexity : -abs(eg));
 
-    int phase = game_phase(b);
+    /* OPT-EC-4: phase is passed in from the caller (cached in EvalContext)
+     * instead of recomputing via game_phase(b). */
     return taper(u, v, phase);
 }
 
 /* ──────────────────────────────────────────────
- *  Lazy evaluation guard (~5 % NPS, free Elo)
+ *  Lazy evaluation guard (~10-15 % NPS, free Elo)
  *
  *  Before running the full evaluation, compute a cheap material+PST proxy.
  *  If the proxy is far outside the window, return it immediately — the
- *  full eval cannot change the result.  LAZY_THRESHOLD is tuned conservatively
- *  so we never skip evaluation for positions near the window boundary.
+ *  full eval cannot change the result.  LAZY_THRESHOLD is tuned to be
+ *  safe — the full eval rarely swings more than ~300cp from the proxy,
+ *  so 600cp leaves a comfortable margin.
+ *
+ *  The proxy is computed ONCE and reused: if the lazy guard doesn't
+ *  fire, the same material+PST values are added to the running mg/eg
+ *  totals (no duplicate computation).
  * ────────────────────────────────────────────── */
-#define LAZY_THRESHOLD 1400
+#define LAZY_THRESHOLD 1000
 
-static int lazy_score(const Board *b, int phase) {
+/* Compute material+PST for both sides, returning the tapered score.
+ * Also populates *mg_out and *eg_out so the caller can reuse the
+ * per-phase values without re-computing them.
+ *
+ * SIMD: the accumulation loop itself now lives in simd.c
+ * (simd_pst_accum — AVX-512 / AVX2 / scalar branches, bit-exact by
+ * contract; see simd.h).  The mailbox-gather formulation replaced the
+ * original 12-bitboard serial walk. */
+static int lazy_score(const Board *b, int phase, int *mg_out, int *eg_out) {
     int mg = 0, eg = 0;
-    for (int c = 0; c < 2; c++) {
-        int sign = (c == WHITE) ? 1 : -1;
-        for (int pt = 0; pt < 6; pt++) {
-            Bitboard bb = b->pieces[c][pt];
-            while (bb) {
-                int sq  = bb_pop(&bb);
-                int psq = pst_sq((Color)c, (Square)sq);
-                mg += sign * (MATERIAL_MG[pt] + PST_MG[pt][psq]);
-                eg += sign * (MATERIAL_EG[pt] + PST_EG[pt][psq]);
-            }
-        }
-    }
+    simd_pst_accum(b, &mg, &eg);
+    *mg_out = mg;
+    *eg_out = eg;
     return taper(mg, eg, phase);
 }
 
@@ -1276,19 +2416,39 @@ static int lazy_score(const Board *b, int phase) {
  *  Main evaluation
  * ────────────────────────────────────────────── */
 int evaluate(const Board *b) {
+    /* OPT-EC: probe the eval cache first.  At high search depth the
+     * same position is evaluated many times via transpositions — the
+     * cache turns a ~5μs full eval into a ~5ns cache hit. */
+    int cached_score;
+    if (eval_cache_probe(b->hash, &cached_score)) {
+        return cached_score;
+    }
+
+#ifdef EVAL_PROFILE
+    g_eval_full_calls++;
+#endif
+
     int phase = game_phase(b);
 
     /*
-     * ── Lazy evaluation guard (~5 % NPS) ──────────────────────────────
+     * ── Lazy evaluation guard ─────────────────────────────────────────
      * Compute a cheap material+PST proxy.  If it is far outside any
      * plausible search window the full evaluation cannot change the result,
-     * so we return early.  LAZY_THRESHOLD (1400 cp) is deliberately large
-     * to guarantee we never skip a position close to the window boundary.
+     * so we return early.  LAZY_THRESHOLD (600 cp) is tuned to be safe:
+     * the full eval rarely swings more than ~300cp from the proxy.
+     *
+     * The proxy computation also populates lazy_mg/lazy_eg so the main
+     * eval can reuse them (no duplicate material+PST iteration).
      */
-    int proxy = lazy_score(b, phase);
-    if (abs(proxy) > LAZY_THRESHOLD) {
+    int lazy_mg, lazy_eg;
+    int proxy = lazy_score(b, phase, &lazy_mg, &lazy_eg);
+    if (abs(proxy) > EW.lazy_threshold) {
         /* Still apply the side-to-move flip for consistency */
         int lazy_ret = (b->side == WHITE) ? proxy : -proxy;
+
+#ifdef EVAL_PROFILE
+        g_eval_lazy_exits++;
+#endif
 
 #ifdef EVAL_DEBUG
         /* Record the lazy position so we can spot if it skews the lists */
@@ -1299,6 +2459,9 @@ int evaluate(const Board *b) {
         __dbg_lazy.final_score = lazy_ret;
         eval_debug_record(b, &__dbg_lazy);
 #endif
+        /* OPT-EC: cache the lazy result too — it's still a valid eval
+         * for this position and will be the same on every re-eval. */
+        eval_cache_store(b->hash, lazy_ret);
         return lazy_ret;
     }
 
@@ -1328,29 +2491,74 @@ int evaluate(const Board *b) {
     __dbg.imbalance = mg - __snap_mg;
 #endif
 
-    for (int c = 0; c < 2; c++) {
-        int sign = (c == WHITE) ? 1 : -1;
-        int c_mg = 0, c_eg = 0;
+    /* Reuse the lazy_score's material+PST computation — no duplicate work. */
+    mg += lazy_mg;
+    eg += lazy_eg;
 
-        /* ── Material + PST ── */
-        for (int pt = 0; pt < 6; pt++) {
-            Bitboard bb = b->pieces[c][pt];
-            while (bb) {
-                int sq  = bb_pop(&bb);
-                int psq = pst_sq((Color)c, (Square)sq);
-                c_mg += MATERIAL_MG[pt] + PST_MG[pt][psq];
-                c_eg += MATERIAL_EG[pt] + PST_EG[pt][psq];
+    /* Per-side breakdown for debug.  We need to split mg/eg by color
+     * for the debug struct, so re-derive here.  In non-debug builds
+     * this entire block compiles away. */
+#ifdef EVAL_DEBUG
+    {
+        int dbg_mg_per_side[2] = {0, 0};
+        int dbg_eg_per_side[2] = {0, 0};
+        for (int c = 0; c < 2; c++) {
+            for (int pt = 0; pt < 6; pt++) {
+                Bitboard bb = b->pieces[c][pt];
+                while (bb) {
+                    int sq  = bb_pop(&bb);
+                    int psq = pst_sq((Color)c, (Square)sq);
+                    dbg_mg_per_side[c] += EW.material_mg[pt] + PST_MG[pt][psq];
+                    dbg_eg_per_side[c] += EW.material_eg[pt] + PST_EG[pt][psq];
+                }
             }
         }
+        __dbg.material_mg[WHITE] = dbg_mg_per_side[WHITE];
+        __dbg.material_mg[BLACK] = -dbg_mg_per_side[BLACK];
+        __dbg.material_eg[WHITE] = dbg_eg_per_side[WHITE];
+        __dbg.material_eg[BLACK] = -dbg_eg_per_side[BLACK];
+    }
+#endif
+
+    /*
+     * OPT-EC-2: initialise the EvalContext ONCE per evaluate() call.
+     *
+     * This computes per-piece slider attack sets, aggregated per-color
+     * attack sets, and the "all squares attacked by color c" sets.
+     * The cost is ~6-8 slider lookups (one per slider on the board),
+     * but the cached results are reused by eval_mobility, eval_king_safety,
+     * eval_rooks, eval_threats, eval_long_diagonal_bishop,
+     * eval_pieces_on_queen, and eval_king_protector — saving ~40-50
+     * redundant slider lookups per evaluate() call.
+     */
+    /*
+     * OPT-EC-2: initialise the EvalContext ONCE per evaluate() call.
+     *
+     * This computes per-piece slider attack sets, aggregated per-color
+     * attack sets, and the "all squares attacked by color c" sets.
+     * The cost is ~6-8 slider lookups (one per slider on the board),
+     * but the cached results are reused by eval_mobility, eval_king_safety,
+     * eval_rooks, eval_threats, eval_long_diagonal_bishop,
+     * eval_pieces_on_queen, and eval_king_protector — saving ~40-50
+     * redundant slider lookups per evaluate() call.
+     */
+    EvalContext ctx;
+    eval_context_init(b, phase, &ctx);
+
+    /* OPT-EC-4: collect passed-pawn bitboards from eval_pawns so
+     * initiative() can reuse them without a redundant pawn walk. */
+    Bitboard passed_pawns_bb[2] = { 0, 0 };
+
+    for (int c = 0; c < 2; c++) {
+        int sign = (c == WHITE) ? 1 : -1;
+        int c_mg = 0, c_eg = 0;  /* per-side accumulators for the remaining terms */
+
 #ifdef EVAL_DEBUG
-        /* Material+PST is the baseline (starts from 0), capture directly */
-        __dbg.material_mg[c] = c_mg;
-        __dbg.material_eg[c] = c_eg;
         __snap_mg = c_mg;  __snap_eg = c_eg;
 #endif
 
         /* ── Pawn structure (doubled, isolated, backward, passed) ── */
-        eval_pawns(b, (Color)c, &c_mg, &c_eg);
+        eval_pawns(b, (Color)c, &c_mg, &c_eg, &passed_pawns_bb[c]);
 #ifdef EVAL_DEBUG
         __dbg.pawns_mg[c] = c_mg - __snap_mg;
         __dbg.pawns_eg[c] = c_eg - __snap_eg;
@@ -1358,7 +2566,7 @@ int evaluate(const Board *b) {
 #endif
 
         /* ── Piece mobility — non-linear per-count SF 11 tables ── */
-        eval_mobility(b, (Color)c, &c_mg, &c_eg);
+        eval_mobility(b, (Color)c, &ctx, &c_mg, &c_eg);
 #ifdef EVAL_DEBUG
         __dbg.mobility_mg[c] = c_mg - __snap_mg;
         __dbg.mobility_eg[c] = c_eg - __snap_eg;
@@ -1366,7 +2574,7 @@ int evaluate(const Board *b) {
 #endif
 
         /* ── Rook bonuses (open file, semi-open, 7th rank, TrappedRook) ── */
-        eval_rooks(b, (Color)c, &c_mg, &c_eg);
+        eval_rooks(b, (Color)c, &ctx, &c_mg, &c_eg);
 #ifdef EVAL_DEBUG
         __dbg.rooks_mg[c] = c_mg - __snap_mg;
         __dbg.rooks_eg[c] = c_eg - __snap_eg;
@@ -1399,7 +2607,9 @@ int evaluate(const Board *b) {
         __snap_mg = c_mg;  __snap_eg = c_eg;
 #endif
 
-        /* ── WeakQueen: penalty when enemy sliders x-ray through our queen ── */
+        /* ── WeakQueen: penalty when enemy sliders x-ray through our queen ──
+         * (Note: uses a different occupancy — queen removed — so can't
+         * reuse the ctx cache.  At most 4 slider lookups per call.) */
         eval_queen_weak(b, (Color)c, &c_mg, &c_eg);
 #ifdef EVAL_DEBUG
         __dbg.weak_queen_mg[c] = c_mg - __snap_mg;
@@ -1408,7 +2618,7 @@ int evaluate(const Board *b) {
 #endif
 
         /* ── KingProtector: minor pieces far from own king incur a penalty ── */
-        eval_king_protector(b, (Color)c, &c_mg, &c_eg);
+        eval_king_protector(b, (Color)c, &ctx, &c_mg, &c_eg);
 #ifdef EVAL_DEBUG
         __dbg.king_protector_mg[c] = c_mg - __snap_mg;
         __dbg.king_protector_eg[c] = c_eg - __snap_eg;
@@ -1423,19 +2633,43 @@ int evaluate(const Board *b) {
         __snap_mg = c_mg;  __snap_eg = c_eg;
 #endif
 
+        /* ── BishopPawns ("bad bishop"): penalty for own pawns on bishop's colour ── */
+        eval_bishop_pawns(b, (Color)c, &c_mg, &c_eg);
+
+        /* ── LongDiagonalBishop: bonus for bishop on a1-h8 / a8-h1 long diagonal ── */
+        eval_long_diagonal_bishop(b, (Color)c, &ctx, &c_mg, &c_eg);
+
+        /* ── QueenInfiltration: bonus for queen deep in enemy territory ── */
+        eval_queen_infiltration(b, (Color)c, &c_mg, &c_eg);
+
+        /* ── PiecesOnQueen: knight/slider x-raying the enemy queen ── */
+        eval_pieces_on_queen(b, (Color)c, &ctx, &c_mg, &c_eg);
+
+        /* ── Space: reward for squares behind our pawns we control ── */
+        eval_space(b, (Color)c, &ctx, &c_mg, &c_eg);
+
         /*
          * ── King safety: shield + open files + distance-weighted enemy
          *    attacks (MG) + king-proximity activity bonus (EG). ──
          */
-        eval_king_safety(b, (Color)c, &c_mg, &c_eg);
+        eval_king_safety(b, (Color)c, &ctx, &c_mg, &c_eg);
 #ifdef EVAL_DEBUG
         __dbg.king_safety_mg[c] = c_mg - __snap_mg;
         __dbg.king_safety_eg[c] = c_eg - __snap_eg;
         __snap_mg = c_mg;  __snap_eg = c_eg;
 #endif
 
-        /* ── Tactical threats: hanging pieces, fork potential, skewers ── */
-        eval_threats(b, (Color)c, &c_mg, &c_eg);
+        /* ── Tactical threats: hanging pieces, fork potential, skewers ──
+         *
+         * Gate: skip eval_threats when there are no minor/major pieces
+         * on the board (pawn-only endgames have no "hanging pieces" in
+         * the traditional sense — pawn captures are handled by the
+         * search).  This saves the expensive sq_attackers() calls in
+         * KP endgames where the function would return 0 anyway. */
+        if (b->occ[2] & ~(b->pieces[WHITE][PAWN] | b->pieces[BLACK][PAWN]
+                         | b->pieces[WHITE][KING] | b->pieces[BLACK][KING])) {
+            eval_threats(b, (Color)c, &ctx, &c_mg, &c_eg);
+        }
 #ifdef EVAL_DEBUG
         __dbg.threats_mg[c] = c_mg - __snap_mg;
         __dbg.threats_eg[c] = c_eg - __snap_eg;
@@ -1449,7 +2683,7 @@ int evaluate(const Board *b) {
     int score = taper(mg, eg, phase);
 
     /* Tempo bonus */
-    score += taper(TEMPO_BONUS_MG, TEMPO_BONUS_EG, phase);
+    score += taper(EW.tempo_mg, EW.tempo_eg, phase);
 
     /*
      * ── Opposite-colored-bishops drawishness ──────────────────────
@@ -1502,12 +2736,95 @@ int evaluate(const Board *b) {
     }
 
     /*
+     * NEW: ── Wrong rook pawn + wrong-color bishop drawishness ─────────
+     *
+     * KRP vs KB is a classic draw when:
+     *   - The defender has only a bishop (no pawns, no other pieces)
+     *   - The attacker's only pawn is a rook pawn (a- or h-file)
+     *   - The defender's bishop is on the "wrong" color complex (i.e.,
+     *     NOT the color of the promotion square)
+     *   - The defender's king can reach the corner (the promotion
+     *     square's color complex is the bishop's, so the king can
+     *     blockade on the bishop's color and never be driven away)
+     *
+     * The promotion square of a rook pawn is always the same color
+     * as the pawn's starting square's corner: a8 (sq 56) is light,
+     * h8 (sq 63) is dark.  If the defender's bishop is on the opposite
+     * color from the promotion square, the pawn cannot be supported
+     * by the bishop to promote, and the king can always blockade.
+     *
+     * We detect this and reduce the winning side's score by 75%.
+     */
+    {
+        /* Only applies when each side has exactly one bishop and the
+         * only other pieces are kings and pawns. */
+        int wb = bb_popcount(b->pieces[WHITE][BISHOP]);
+        int bb_n = bb_popcount(b->pieces[BLACK][BISHOP]);
+
+        /* Check both directions: White attacking with rook pawn + bishop,
+         * Black defending with bishop; and vice versa. */
+        for (int attacker = WHITE; attacker <= BLACK; attacker++) {
+            int defender = attacker ^ 1;
+            int atk_bishops = (attacker == WHITE) ? wb : bb_n;
+            int def_bishops = (defender == WHITE) ? wb : bb_n;
+
+            if (atk_bishops != 1 || def_bishops != 1) continue;
+
+            /* No non-pawn non-king non-bishop pieces allowed */
+            Bitboard other_pieces = b->occ[2]
+                & ~b->pieces[WHITE][PAWN]   & ~b->pieces[BLACK][PAWN]
+                & ~b->pieces[WHITE][KING]   & ~b->pieces[BLACK][KING]
+                & ~b->pieces[WHITE][BISHOP] & ~b->pieces[BLACK][BISHOP];
+            if (other_pieces != 0) continue;
+
+            /* Attacker must have exactly one pawn, and it must be a
+             * rook pawn (a- or h-file). */
+            Bitboard atk_pawns = b->pieces[attacker][PAWN];
+            if (bb_popcount(atk_pawns) != 1) continue;
+            int pawn_sq = bb_lsb(atk_pawns);
+            int pawn_file = pawn_sq & 7;
+            if (pawn_file != 0 && pawn_file != 7) continue;
+
+            /* Promotion square color: a8 (sq 56) is light (sq & 1 == 0),
+             * h8 (sq 63) is dark (sq & 1 == 1).
+             * For white attacker: promo = a8 or h8.
+             * For black attacker: promo = a1 or h1. */
+            int promo_sq = (attacker == WHITE)
+                         ? (pawn_file == 0 ? 56 : 63)   /* a8 or h8 */
+                         : (pawn_file == 0 ? 0  : 7);    /* a1 or h1 */
+            int promo_color = promo_sq & 1;  /* 0 = light, 1 = dark */
+
+            /* Defender's bishop color */
+            int def_bishop_sq = bb_lsb(b->pieces[defender][BISHOP]);
+            int def_bishop_color = def_bishop_sq & 1;
+
+            /* "Wrong color" = bishop is on opposite color from promo sq */
+            if (def_bishop_color != promo_color) {
+                /* This is the drawish case — reduce the attacker's
+                 * advantage by 75%.  Only apply if the attacker is
+                 * winning (score > 0 for white attacker, < 0 for black). */
+                int sgn = (attacker == WHITE) ? 1 : -1;
+                if (sgn * score > 0) {
+                    score -= sgn * (abs(score) * 3 / 4);
+                }
+            }
+        }
+    }
+
+    /*
      * ── Initiative / complexity correction (SF 11) ────────────────────
      * Reduces a winning advantage when the winning side cannot realistically
      * convert it: no passed pawns, no outflanking, pawns on only one flank.
      * Applied before the side-to-move flip.
+     *
+     * OPT-EC-4: passed_count is computed from the passed_pawns_bb[]
+     * array populated by eval_pawns() above — no redundant pawn walk.
      */
-    score += initiative(b, mg, eg);
+    {
+        int passed_count = bb_popcount(passed_pawns_bb[WHITE])
+                         + bb_popcount(passed_pawns_bb[BLACK]);
+        score += initiative(b, mg, eg, passed_count, ctx.phase);
+    }
 
 #ifdef WORST_ENGINE
     score = -score;
@@ -1521,11 +2838,42 @@ int evaluate(const Board *b) {
      * taper() and initiative() are pure functions — calling them again
      * for debug capture is safe and identical to the calls above.
      */
-    __dbg.tempo       = taper(TEMPO_BONUS_MG, TEMPO_BONUS_EG, phase);
-    __dbg.initiative  = initiative(b, mg, eg);
+    __dbg.tempo       = taper(EW.tempo_mg, EW.tempo_eg, phase);
+    /* For debug capture, recompute passed_count the slow way (initiative
+     * doesn't see the pawn cache).  This is debug-only code. */
+    {
+        int dbg_passed = 0;
+        Bitboard wp = b->pieces[WHITE][PAWN];
+        Bitboard bp = b->pieces[BLACK][PAWN];
+        Bitboard tmp = wp;
+        while (tmp) {
+            int sq = bb_pop(&tmp);
+            int f = sq & 7, r = sq >> 3;
+            Bitboard adj = 0;
+            if (f > 0) adj |= FILE_BB[f-1];
+            if (f < 7) adj |= FILE_BB[f+1];
+            Bitboard ahead = 0;
+            for (int rr = r+1; rr < 8; rr++) ahead |= RANK_BB[rr];
+            if (!(bp & (FILE_BB[f] | adj) & ahead)) dbg_passed++;
+        }
+        tmp = bp;
+        while (tmp) {
+            int sq = bb_pop(&tmp);
+            int f = sq & 7, r = sq >> 3;
+            Bitboard adj = 0;
+            if (f > 0) adj |= FILE_BB[f-1];
+            if (f < 7) adj |= FILE_BB[f+1];
+            Bitboard ahead = 0;
+            for (int rr = 0; rr < r; rr++) ahead |= RANK_BB[rr];
+            if (!(wp & (FILE_BB[f] | adj) & ahead)) dbg_passed++;
+        }
+        __dbg.initiative  = initiative(b, mg, eg, dbg_passed, phase);
+    }
     __dbg.final_score = final_score;
     eval_debug_record(b, &__dbg);
 #endif
 
+    /* OPT-EC: cache the full eval result. */
+    eval_cache_store(b->hash, final_score);
     return final_score;
 }

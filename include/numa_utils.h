@@ -1,22 +1,14 @@
 /*
- * numa_utils.h — NUMA topology detection and thread pinning (Linux only)
+ * numa_utils.h — NUMA topology detection and thread pinning
+ *
+ * Implemented for Linux and Windows.  On other platforms every function
+ * degrades to a single-node no-op.
  */
 #pragma once
 #include <stddef.h>
-#define _GNU_SOURCE
-
-#ifndef __GLIBC__
-typedef struct { unsigned long bits[16]; } cpu_set_t;
-#endif
-
-#include <sched.h>
 
 /* Count the number of NUMA nodes.  Returns 1 if NUMA is not available. */
 int numa_num_nodes(void);
-
-/* Read the CPU list for a NUMA node into a cpu_set_t.
- * Returns the number of CPUs in the set, or 0 on failure. */
-int numa_node_cpus(int node, cpu_set_t *mask, size_t masksize);
 
 /* Bind the calling thread to a NUMA node.
  * Returns 0 on success, -1 on failure. */

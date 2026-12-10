@@ -16,6 +16,7 @@ AC_CONFIG_MACRO_DIRS([m4])
 AC_CONFIG_SRCDIR([src/main.c])          # sanity-check: fails if this file is missing
 AC_CONFIG_HEADERS([include/config.h])   # generates a config.h with detected defines
 AC_CONFIG_AUX_DIR([build-aux])
+AC_CANONICAL_HOST
 AM_INIT_AUTOMAKE([foreign -Wall -Werror subdir-objects])
 
 # Require a C compiler that supports C2x
@@ -29,6 +30,18 @@ AX_CHECK_COMPILE_FLAG([-march=native],
     [MARCH_NATIVE="-march=native"],
     [AC_MSG_WARN([-march=native not supported; CPU-specific optimisations disabled.])
      MARCH_NATIVE=""])
+
+# An explicit -march=/-mcpu= from the user (e.g. CFLAGS="-march=x86-64-v3",
+# as the release workflow passes) must win.  GCC honours the LAST -march on
+# the command line, so appending -march=native after it would silently
+# override the requested baseline and make "portable" binaries use whatever
+# ISA the build machine happens to have.
+case " $CFLAGS " in
+    *" -march="*|*" -mcpu="*)
+        AC_MSG_NOTICE([explicit -march/-mcpu in CFLAGS: not adding -march=native])
+        MARCH_NATIVE=""
+        ;;
+esac
 AC_SUBST([MARCH_NATIVE])
 
 # ── SIMD ISA selection (compile-time branches for the evaluate()/negamax()
@@ -101,6 +114,26 @@ AC_LINK_IFELSE(
     [AC_LANG_PROGRAM([[]], [[long long x = __builtin_ctzll(1ULL);]])],
     [AC_MSG_RESULT([yes])],
     [AC_MSG_ERROR([__builtin_ctzll not available. Use GCC or Clang.])])
+
+# ── Platform / threading ─────────────────────────────────────────
+#
+# On Windows (MinGW-w64) the engine uses native Win32 threads through
+# include/compat.h, so no pthreads emulation library is needed.
+# Everywhere else we use POSIX threads; on older glibc (< 2.34) and some
+# other systems pthread_create lives in libpthread, so look for it.
+#
+# __USE_MINGW_ANSI_STDIO makes printf/scanf C99-conformant on MinGW
+# (%zu, %llu, ...) instead of using the legacy msvcrt behaviour.
+case "$host_os" in
+    mingw*)
+        AC_MSG_NOTICE([Windows target detected: using native Win32 threads])
+        CPPFLAGS="$CPPFLAGS -D__USE_MINGW_ANSI_STDIO=1"
+        ;;
+    *)
+        AC_SEARCH_LIBS([pthread_create], [pthread], [],
+            [AC_MSG_ERROR([POSIX threads (pthread_create) not found.])])
+        ;;
+esac
 
 # libm
 AC_CHECK_LIB([m], [sqrt], [],

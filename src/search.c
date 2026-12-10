@@ -33,21 +33,19 @@
  *  • Time management: check every 2048 nodes; stop when budget exceeded
  */
 
-#define _POSIX_C_SOURCE 199309L
-
 #include "search.h"
 #include "movegen.h"
 #include "eval.h"
 #include "simd.h"
 #include "book.h"
 #include "numa_utils.h"
+#include "compat.h"
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
 #include <limits.h>
-#include <time.h>      /* clock_gettime, CLOCK_MONOTONIC */
-#include <pthread.h>   /* Lazy SMP multi-threading */
+#include <stdint.h>
 
 #ifdef EVAL_DEBUG
 #  include "eval_debug.h"
@@ -638,10 +636,8 @@ static void decay_heuristics(SearchInfo *si) {
  *    • max_time_ms (hard): when we MUST stop.  Used inside negamax.
  *  When only `depth` is requested, both are 0 → search runs to depth.
  * ────────────────────────────────────────────── */
-static long now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+static int64_t now_ms(void) {
+    return salmon_now_ms();
 }
 
 bool time_up(SearchInfo *si) {
@@ -662,7 +658,7 @@ bool time_up(SearchInfo *si) {
         if (g_thread_nodes[si->thread_id].count >= share) return true;
     }
     if (si->max_time_ms <= 0) return false;
-    long elapsed = now_ms() - si->start_time_ms;
+    int64_t elapsed = now_ms() - si->start_time_ms;
     return elapsed >= si->max_time_ms;
 }
 
@@ -1889,7 +1885,7 @@ static void *search_thread(void *arg) {
         if (time_up(si)) break;
 
         if (si->allotted_ms > 0) {
-            long elapsed = now_ms() - si->start_time_ms;
+            int64_t elapsed = now_ms() - si->start_time_ms;
             if (elapsed >= si->allotted_ms) break;
 
             /* CORR-TM: stability-aware early stop.
@@ -1951,7 +1947,7 @@ static SearchThreadArg *get_thread_arg(int tid) {
 /* Reset the per-go volatile fields of a persistent arg. */
 static void prep_thread_arg(SearchThreadArg *arg, Board *b,
                             SearchLimits *lim, int tid, ThreadResult *res,
-                            long start_ms, int allotted_ms, int max_time_ms) {
+                            int64_t start_ms, int allotted_ms, int max_time_ms) {
     arg->board_copy      = *b;
     arg->limits          = lim;
     arg->thread_id       = tid;
@@ -1974,7 +1970,7 @@ void search_reset_heuristics(void) {
 }
 
 void search(Board *b, SearchLimits *lim) {
-    long start_ms = now_ms();
+    int64_t start_ms = now_ms();
 
     /* Bump TT generation so this search's entries outcompete stale
      * entries from previous searches during replacement. */
@@ -2080,9 +2076,10 @@ void search(Board *b, SearchLimits *lim) {
     }
 
     /* Multi-threaded path (Lazy SMP). */
-    pthread_t       threads[64];
+    salmon_thread_t  threads[64];
+    bool             started[64] = {false};
     SearchThreadArg *args[64];
-    ThreadResult    results[64];
+    ThreadResult     results[64];
 
     /* CORR-PERSIST: lazily-allocated persistent args (see get_thread_arg).
      * Tables survive across moves; only volatile fields reset. */
@@ -2098,14 +2095,19 @@ void search(Board *b, SearchLimits *lim) {
         g_thread_nodes[i].count = 0;  /* reset shared node counter */
     }
 
-    /* Start all threads. */
+    /* Start all threads.  If the OS refuses to create a helper thread we
+     * simply search with fewer threads; if even thread 0 cannot be created
+     * we run it on the calling thread so a result is always produced. */
     for (int i = 0; i < num_threads && i < 64; i++) {
-        pthread_create(&threads[i], NULL, search_thread, args[i]);
+        started[i] = salmon_thread_create(&threads[i], SALMON_SEARCH_STACK_BYTES,
+                                          search_thread, args[i]) == 0;
+        if (!started[i] && i == 0)
+            search_thread(args[0]);
     }
 
-    /* Wait for all threads. */
+    /* Wait for all threads that were actually started. */
     for (int i = 0; i < num_threads && i < 64; i++) {
-        pthread_join(threads[i], NULL);
+        if (started[i]) salmon_thread_join(&threads[i]);
     }
 
     /* Pick the best move using Ethereal-style thread voting.

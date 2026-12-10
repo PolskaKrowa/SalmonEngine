@@ -12,17 +12,17 @@ and monospaced list views.  If it works, don't fix it.
                 │  • every current game + engine statistics        │
                 │  • worker enrolment & network key management     │
                 │  • engine profile & lichess settings             │
-                │ ROUTER tcp://0.0.0.0:5555   ┌──────────────┐    │
-                │  ├─ lichess event stream    │ salmonengine │    │
-                │  └─ assigns games           └──────────────┘    │
-                └──────┬───────────────────┬───────────────────────┘
-        authenticated │                   │  authenticated
-     ┌── worker ─────▼──┐        ┌── worker ▼──────────┐
-     │ DEALER, --worker  │        │ DEALER, --worker    │
-     │ ┌──────────────┐ │        │ ┌──────────────┐    │
-     │ │ salmonengine │ │  ...    │ │ salmonengine │    │
-     │ └──────────────┘ │        │ └──────────────┘    │
-     └───────────────────┘        └─────────────────────┘
+                │ ROUTER tcp://0.0.0.0:5555   ┌──────────────┐     │
+                │  ├─ lichess event stream    │ salmonengine │     │
+                │  └─ assigns games           └──────────────┘     │
+                └──────┬────────────────────┬──────────────────────┘
+         authenticated │                    │  authenticated
+      ┌── worker ──────▼─┐       ┌── worker ▼──────────┐
+      │ DEALER, --worker │       │ DEALER, --worker    │
+      │ ┌──────────────┐ │       │ ┌──────────────┐    │
+      │ │ salmonengine │ │  ...  │ │ salmonengine │    │
+      │ └──────────────┘ │       │ └──────────────┘    │
+      └──────────────────┘       └─────────────────────┘
 ```
 
 **One master per lichess account.**  It binds a ZeroMQ ROUTER, opens the

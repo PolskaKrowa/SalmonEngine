@@ -35,7 +35,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
-#include <pthread.h>
+#include "compat.h"
 #include <time.h>
 
 #ifndef M_PI
@@ -518,8 +518,9 @@ static double compute_gradients_mt(const NNUENet *net, const TunePos *positions,
 
     NNUEGrad     **tgrads  = malloc((size_t)nthreads * sizeof(NNUEGrad *));
     GradWorkerCtx *ctxs    = malloc((size_t)nthreads * sizeof(GradWorkerCtx));
-    pthread_t     *threads = malloc((size_t)nthreads * sizeof(pthread_t));
-    if (!tgrads || !ctxs || !threads) { perror("compute_gradients_mt"); exit(1); }
+    salmon_thread_t *threads = malloc((size_t)nthreads * sizeof(salmon_thread_t));
+    bool            *started = calloc((size_t)nthreads, sizeof(bool));
+    if (!tgrads || !ctxs || !threads || !started) { perror("compute_gradients_mt"); exit(1); }
 
     int slice = count / nthreads;
     for (int t = 0; t < nthreads; t++) {
@@ -534,18 +535,22 @@ static double compute_gradients_mt(const NNUENet *net, const TunePos *positions,
         ctxs[t].partial_err = 0.0;
         ctxs[t].wdl_lambda  = wdl_lambda;
 
-        pthread_create(&threads[t], NULL, grad_worker_fn, &ctxs[t]);
+        if (salmon_thread_create(&threads[t], SALMON_SEARCH_STACK_BYTES,
+                                 grad_worker_fn, &ctxs[t]) == 0)
+            started[t] = true;
+        else
+            grad_worker_fn(&ctxs[t]);   /* run this slice on the calling thread */
     }
 
     zero_grad(grad_out);
     double total_err = 0.0;
     for (int t = 0; t < nthreads; t++) {
-        pthread_join(threads[t], NULL);
+        if (started[t]) salmon_thread_join(&threads[t]);
         add_grad(grad_out, tgrads[t]);
         total_err += ctxs[t].partial_err;
         free(tgrads[t]);
     }
-    free(threads); free(ctxs); free(tgrads);
+    free(threads); free(started); free(ctxs); free(tgrads);
 
     dist_allreduce_gradients(grad_out);
 
@@ -1037,11 +1042,10 @@ void self_play_worker_t(int num_games, int depth, double temperature,
         return;
     }
 
-    pthread_t      threads[MAX_TUNE_THREADS];
-    SelfPlayCtx    ctxs   [MAX_TUNE_THREADS];
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, 32 * 1024 * 1024);
+    salmon_thread_t threads[MAX_TUNE_THREADS];
+    bool            started[MAX_TUNE_THREADS] = {false};
+    SelfPlayCtx     ctxs   [MAX_TUNE_THREADS];
+    const size_t    stack_bytes = (size_t)32 * 1024 * 1024;
 
     int base = num_games / nt, extra = num_games % nt;
     for (int t = 0; t < nt; t++) {
@@ -1050,12 +1054,15 @@ void self_play_worker_t(int num_games, int depth, double temperature,
         ctxs[t].temperature = temperature;
         ctxs[t].seed       = (unsigned int)(time(NULL) ^ (t * 2654435761u));
         ctxs[t].out_ds     = NULL;
-        pthread_create(&threads[t], &attr, self_play_thread_fn, &ctxs[t]);
+        if (salmon_thread_create(&threads[t], stack_bytes,
+                                 self_play_thread_fn, &ctxs[t]) == 0)
+            started[t] = true;
+        else
+            self_play_thread_fn(&ctxs[t]);   /* run this share on the calling thread */
     }
-    pthread_attr_destroy(&attr);
 
     for (int t = 0; t < nt; t++) {
-        pthread_join(threads[t], NULL);
+        if (started[t]) salmon_thread_join(&threads[t]);
         PosDataset *src = ctxs[t].out_ds;
         if (!src) continue;
         int to_copy = src->count;

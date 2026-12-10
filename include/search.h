@@ -32,11 +32,12 @@ typedef struct {
 /* ── Per-search state ── */
 typedef struct {
     SearchLimits *limits;
-    /* Wall-clock start time (CLOCK_MONOTONIC). Using clock() would be wrong
-     * in multi-threaded mode because clock() sums CPU time across threads. */
-    struct timespec start_time_ts;
+    /* Wall-clock start time in monotonic milliseconds (salmon_now_ms()).
+     * Using clock() would be wrong in multi-threaded mode because clock()
+     * sums CPU time across threads. */
+    int64_t       start_time_ms;
     /* Backwards-compat: legacy clock() value, still used by perft/test paths
-     * that don't initialise start_time_ts. */
+     * that don't initialise start_time_ms. */
     clock_t       start_time;
     int           allotted_ms;
 

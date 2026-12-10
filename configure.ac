@@ -18,6 +18,7 @@ AC_CONFIG_MACRO_DIRS([m4])
 AC_CONFIG_SRCDIR([src/main.c])          # sanity-check: fails if this file is missing
 AC_CONFIG_HEADERS([include/config.h])   # generates a config.h with detected defines
 AC_CONFIG_AUX_DIR([build-aux])
+AC_CANONICAL_HOST
 AM_INIT_AUTOMAKE([foreign -Wall -Werror subdir-objects])
 
 # ── C compiler ────────────────────────────────────────────────────────────
@@ -44,27 +45,53 @@ AC_COMPILE_IFELSE([AC_LANG_PROGRAM()],
      AC_MSG_WARN([-march=native not supported; CPU-specific optimisations disabled.])
      MARCH_NATIVE=""])
 CFLAGS="$save_CFLAGS"
+
+# An explicit -march=/-mcpu= from the user (e.g. CFLAGS="-march=x86-64-v3",
+# as the release workflow passes) must win.  GCC honours the LAST -march on
+# the command line, so appending -march=native after it would silently
+# override the requested baseline and make "portable" binaries use whatever
+# ISA the build machine happens to have.
+case " $CFLAGS " in
+    *" -march="*|*" -mcpu="*)
+        AC_MSG_NOTICE([explicit -march/-mcpu in CFLAGS: not adding -march=native])
+        MARCH_NATIVE=""
+        ;;
+esac
 AC_SUBST([MARCH_NATIVE])
 
-# Detect CPU SIMD support for NNUE optimisations
-AC_MSG_CHECKING([whether $CC accepts -mavx2])
+# Detect which SIMD/bit-manipulation ISA extensions the *target* enables.
+#
+# HAVE_AVX2 / HAVE_BMI2 gate code that uses AVX2 and BMI2 intrinsics
+# (nnue.c, bitboard.c).  Those intrinsics only compile -- and only run --
+# when the target ISA includes the extension, so we must test what the
+# final CFLAGS (including -march=native when we add it, or an explicit
+# -march=x86-64-v3 etc. from the user) actually enable.  Merely checking
+# that the compiler *accepts* -mavx2 is not enough: it says nothing about
+# the target, and would enable AVX2 code in a baseline x86-64 build.
+AC_MSG_CHECKING([whether the target ISA enables AVX2])
 save_CFLAGS="$CFLAGS"
-CFLAGS="$CFLAGS -mavx2"
-AC_COMPILE_IFELSE([AC_LANG_PROGRAM()],
+CFLAGS="$CFLAGS $MARCH_NATIVE"
+AC_COMPILE_IFELSE(
+    [AC_LANG_PROGRAM([[#ifndef __AVX2__
+#error AVX2 not enabled for this target
+#endif]], [[]])],
     [AC_MSG_RESULT([yes]); HAVE_AVX2=1],
-    [AC_MSG_RESULT([no]); HAVE_AVX2=0])
+    [AC_MSG_RESULT([no]);  HAVE_AVX2=0])
 CFLAGS="$save_CFLAGS"
-AC_DEFINE_UNQUOTED([HAVE_AVX2], [$HAVE_AVX2], [Define to 1 if AVX2 is available])
+AC_DEFINE_UNQUOTED([HAVE_AVX2], [$HAVE_AVX2], [Define to 1 if the target enables AVX2])
 AC_SUBST([HAVE_AVX2])
 
-AC_MSG_CHECKING([whether $CC accepts -mbmi2])
+AC_MSG_CHECKING([whether the target ISA enables BMI2])
 save_CFLAGS="$CFLAGS"
-CFLAGS="$CFLAGS -mbmi2"
-AC_COMPILE_IFELSE([AC_LANG_PROGRAM()],
+CFLAGS="$CFLAGS $MARCH_NATIVE"
+AC_COMPILE_IFELSE(
+    [AC_LANG_PROGRAM([[#ifndef __BMI2__
+#error BMI2 not enabled for this target
+#endif]], [[]])],
     [AC_MSG_RESULT([yes]); HAVE_BMI2=1],
-    [AC_MSG_RESULT([no]); HAVE_BMI2=0])
+    [AC_MSG_RESULT([no]);  HAVE_BMI2=0])
 CFLAGS="$save_CFLAGS"
-AC_DEFINE_UNQUOTED([HAVE_BMI2], [$HAVE_BMI2], [Define to 1 if BMI2 is available])
+AC_DEFINE_UNQUOTED([HAVE_BMI2], [$HAVE_BMI2], [Define to 1 if the target enables BMI2])
 AC_SUBST([HAVE_BMI2])
 
 # ── Required builtins ─────────────────────────────────────────────────────
@@ -86,8 +113,22 @@ AC_LINK_IFELSE(
 AC_CHECK_LIB([m], [sqrt], [],
     [AC_MSG_ERROR([libm not found. Install libc development headers.])])
 
-AC_CHECK_LIB([pthread], [pthread_create], [],
-    [AC_MSG_ERROR([libpthread not found. Install libc development headers.])])
+# Threads.  On Windows (MinGW-w64) the engine uses native Win32 threads via
+# include/compat.h, so no pthreads library is needed.  Elsewhere we use POSIX
+# threads; on older glibc (< 2.34) pthread_create lives in libpthread.
+#
+# __USE_MINGW_ANSI_STDIO makes printf/scanf C99-conformant on MinGW
+# (%zu, %llu, ...) instead of the legacy msvcrt behaviour.
+case "$host_os" in
+    mingw*)
+        AC_MSG_NOTICE([Windows target detected: using native Win32 threads])
+        CPPFLAGS="$CPPFLAGS -D__USE_MINGW_ANSI_STDIO=1"
+        ;;
+    *)
+        AC_SEARCH_LIBS([pthread_create], [pthread], [],
+            [AC_MSG_ERROR([POSIX threads (pthread_create) not found.])])
+        ;;
+esac
 
 # ── Build-mode flags ──────────────────────────────────────────────────────
 

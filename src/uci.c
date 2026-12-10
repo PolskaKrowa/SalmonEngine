@@ -6,8 +6,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <ctype.h>
-#include <strings.h>   /* strncasecmp */
-#include <pthread.h>
+#include "compat.h"   /* threads, strncasecmp */
 
 /* Default TT size in MB */
 #define DEFAULT_HASH_MB 64
@@ -149,7 +148,7 @@ static SearchLimits g_limits;  /* allocated once, avoids stack VLA */
  * worker is running, the main loop continues reading stdin so it can
  * receive `stop` (or `quit`). `search_running` is set while the worker
  * is active; the main loop joins it before processing any new command. */
-static pthread_t g_search_thread;
+static salmon_thread_t g_search_thread;
 static bool      g_search_running = false;
 static Board    *g_search_board   = NULL;
 
@@ -170,7 +169,7 @@ static void wait_for_search_done(void) {
          * search we need to abort the in-flight search before touching
          * the board. */
         g_limits.stop = true;
-        pthread_join(g_search_thread, NULL);
+        salmon_thread_join(&g_search_thread);
         g_search_running = false;
     }
 }
@@ -215,7 +214,8 @@ static void handle_go(Board *b, const char *line) {
      * inside search() and couldn't process incoming commands. */
     g_search_board = b;
     g_search_running = true;
-    if (pthread_create(&g_search_thread, NULL, search_worker, NULL) != 0) {
+    if (salmon_thread_create(&g_search_thread, SALMON_SEARCH_STACK_BYTES,
+                             search_worker, NULL) != 0) {
         /* Spawn failed — fall back to blocking search. */
         g_search_running = false;
         search(b, &g_limits);

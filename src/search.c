@@ -1,8 +1,3 @@
-/* clock_gettime + CLOCK_MONOTONIC require _POSIX_C_SOURCE >= 199309L.
- * The Makefile builds with -std=c2x which defines strict ANSI mode,
- * so we have to opt in explicitly. */
-#define _POSIX_C_SOURCE 199309L
-
 /*
  * search.c — Move searching (SF 11 refactored, optimised)
  *
@@ -38,6 +33,7 @@
 #include "eval.h"
 #include "nnue.h"
 #include "book.h"
+#include "compat.h"
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -314,23 +310,20 @@ static void decay_history(SearchInfo *si) {
 /* ──────────────────────────────────────────────
  *  Time management
  *
- *  Uses CLOCK_MONOTONIC (wall-clock) instead of clock() (CPU time).
+ *  Uses a monotonic wall-clock (salmon_now_ms) instead of clock() (CPU time).
  *  clock() sums across threads, so in lazy-SMP mode N threads would
  *  trigger the time check N× too early. Wall-clock is also what UCI
  *  GUIs expect when they send `wtime`/`btime` in milliseconds.
  * ────────────────────────────────────────────── */
-static int64_t monotonic_ms(const struct timespec *start) {
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    int64_t ms = (int64_t)(now.tv_sec - start->tv_sec) * 1000
-               + (int64_t)(now.tv_nsec - start->tv_nsec) / 1000000;
+static int64_t monotonic_ms(int64_t start_ms) {
+    int64_t ms = salmon_now_ms() - start_ms;
     return ms < 0 ? 0 : ms;
 }
 
 bool time_up(SearchInfo *si) {
     if (si->limits->infinite || si->limits->stop) return si->limits->stop;
     if (si->allotted_ms <= 0) return false;
-    int64_t elapsed = monotonic_ms(&si->start_time_ts);
+    int64_t elapsed = monotonic_ms(si->start_time_ms);
     return elapsed >= si->allotted_ms;
 }
 
@@ -977,7 +970,7 @@ static void search_single_thread(Board *b, SearchLimits *lim, int thread_idx) {
     SearchInfo si;
     memset(&si, 0, sizeof(si));
     si.limits = lim;
-    clock_gettime(CLOCK_MONOTONIC, &si.start_time_ts);
+    si.start_time_ms = salmon_now_ms();
     si.start_time = clock();  /* backwards-compat for any legacy callers */
 
     /* Each thread initialises its own thread-local NNUE accumulator stack.
@@ -1037,8 +1030,7 @@ static void search_single_thread(Board *b, SearchLimits *lim, int thread_idx) {
         int eff_depth = depth;
 
         si.seldepth = 0;
-        struct timespec iter_start_ts;
-        clock_gettime(CLOCK_MONOTONIC, &iter_start_ts);
+        int64_t iter_start_ms = salmon_now_ms();
         uint64_t nodes_at_iter_start = si.nodes;
         if (depth > 1) decay_history(&si);
 
@@ -1092,8 +1084,8 @@ static void search_single_thread(Board *b, SearchLimits *lim, int thread_idx) {
         if (thread_idx == 0) {
             char mv_str[6];
             move_to_str(best_move, mv_str);
-            int elapsed_ms = (int)monotonic_ms(&si.start_time_ts);
-            int iter_ms    = (int)monotonic_ms(&iter_start_ts);
+            int elapsed_ms = (int)monotonic_ms(si.start_time_ms);
+            int iter_ms    = (int)monotonic_ms(iter_start_ms);
             long long nps  = iter_ms > 0
                              ? (long long)((si.nodes - nodes_at_iter_start) * 1000ULL / (unsigned)iter_ms)
                              : 0;
@@ -1131,8 +1123,6 @@ done:
 /* ──────────────────────────────────────────────
  *  Lazy-SMP wrapper
  * ────────────────────────────────────────────── */
-#include <pthread.h>
-
 typedef struct {
     Board        *b;
     SearchLimits *lim;
@@ -1160,10 +1150,11 @@ void search(Board *b, SearchLimits *lim) {
     } else {
         /* Spawn n_threads-1 helpers; main thread runs as thread 0 in-place
          * so it can print info lines without going through pthread_join. */
-        pthread_t *tids = (pthread_t *)calloc((size_t)n_threads - 1, sizeof(pthread_t));
-        ThreadArg *args = (ThreadArg *)calloc((size_t)n_threads - 1, sizeof(ThreadArg));
-        if (!tids || !args) {
-            free(tids); free(args);
+        salmon_thread_t *tids    = (salmon_thread_t *)calloc((size_t)n_threads - 1, sizeof(salmon_thread_t));
+        bool            *started = (bool *)calloc((size_t)n_threads - 1, sizeof(bool));
+        ThreadArg       *args    = (ThreadArg *)calloc((size_t)n_threads - 1, sizeof(ThreadArg));
+        if (!tids || !started || !args) {
+            free(tids); free(started); free(args);
             search_single_thread(b, lim, 0);
             return;
         }
@@ -1172,11 +1163,12 @@ void search(Board *b, SearchLimits *lim) {
             args[i - 1].b = b;
             args[i - 1].lim = lim;
             args[i - 1].thread_idx = i;
-            if (pthread_create(&tids[i - 1], NULL, worker_thread_main, &args[i - 1]) != 0) {
-                /* Spawn failed — run that thread's work inline by simply
-                 * running with fewer threads. Mark the slot so join skips it. */
-                tids[i - 1] = 0;
-            }
+            /* Explicit stack size: Windows defaults to 1 MB and macOS to
+             * 512 KB for secondary threads, too small for deep search. */
+            started[i - 1] = salmon_thread_create(&tids[i - 1], SALMON_SEARCH_STACK_BYTES,
+                                                  worker_thread_main, &args[i - 1]) == 0;
+            /* If the spawn failed we simply search with fewer threads;
+             * started[] makes the join loop skip the slot. */
         }
 
         /* Main thread runs as thread 0 in-place. */
@@ -1185,9 +1177,10 @@ void search(Board *b, SearchLimits *lim) {
         /* Signal helpers to stop (in case they haven't noticed yet) and join. */
         lim->stop = true;
         for (int i = 1; i < n_threads; i++) {
-            if (tids[i - 1] != 0) pthread_join(tids[i - 1], NULL);
+            if (started[i - 1]) salmon_thread_join(&tids[i - 1]);
         }
         free(tids);
+        free(started);
         free(args);
     }
 

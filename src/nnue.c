@@ -24,7 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include <pthread.h>
+#include "compat.h"
 
 #if defined(HAVE_AVX2) && HAVE_AVX2
 #include <immintrin.h>
@@ -368,7 +368,8 @@ void nnue_init_random(NNUENet *net) {
 #define NNUE_VERSION  2u           /* v2: HalfKAv2_hm + L3 + SCReLU        */
 
 int nnue_save(const NNUENet *net, const char *path) {
-    /* Write to a temp file first, then rename — atomic on POSIX */
+    /* Write to a temp file first, then rename over the target (atomic on
+     * POSIX; MoveFileEx with REPLACE_EXISTING on Windows). */
     char tmp[256];
     snprintf(tmp, sizeof tmp, "%s.tmp", path);
     FILE *f = fopen(tmp, "wb");
@@ -392,7 +393,7 @@ int nnue_save(const NNUENet *net, const char *path) {
 #undef WF
 
     if (fflush(f) || fclose(f)) { perror("nnue_save: fclose"); remove(tmp); return -1; }
-    if (rename(tmp, path))       { perror("nnue_save: rename"); remove(tmp); return -1; }
+    if (salmon_rename_replace(tmp, path)) { perror("nnue_save: rename"); remove(tmp); return -1; }
     return 0;
 err:
     perror("nnue_save: write");
@@ -500,8 +501,8 @@ static void nnue_acc_ensure_allocated(void) {
     if (!g_acc_stack) {
         g_acc_stack = (NNUEAccum *)calloc(MAX_PLY + 1, sizeof(NNUEAccum));
         if (!g_acc_stack) {
-            fprintf(stderr, "nnue_acc: thread %p failed to allocate accumulator "
-                    "stack (%zu bytes)\n", (void *)pthread_self(),
+            fprintf(stderr, "nnue_acc: failed to allocate accumulator "
+                    "stack (%zu bytes)\n",
                     (size_t)(MAX_PLY + 1) * sizeof(NNUEAccum));
         }
     }

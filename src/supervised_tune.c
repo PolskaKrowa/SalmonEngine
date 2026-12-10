@@ -68,7 +68,7 @@
 
 #include <openblas/cblas.h>
 #include <math.h>
-#include <pthread.h>
+#include "compat.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -785,8 +785,9 @@ static double sup_batch_gradient(const NNUENet *net,
     /* Multi-threaded path */
     NNUEGrad     **tgrads  = malloc((size_t)nthreads * sizeof(NNUEGrad *));
     SupGradWorker *ctxs    = malloc((size_t)nthreads * sizeof(SupGradWorker));
-    pthread_t     *threads = malloc((size_t)nthreads * sizeof(pthread_t));
-    if (!tgrads || !ctxs || !threads) {
+    salmon_thread_t *threads = malloc((size_t)nthreads * sizeof(salmon_thread_t));
+    bool            *started = calloc((size_t)nthreads, sizeof(bool));
+    if (!tgrads || !ctxs || !threads || !started) {
         perror("sup_batch_gradient: malloc"); exit(1);
     }
 
@@ -807,19 +808,23 @@ static double sup_batch_gradient(const NNUENet *net,
         /* Give each thread a distinct PRNG stream */
         *rng = *rng * 1664525u + 1013904223u;
         ctxs[t].rng = *rng ^ (unsigned int)(t * 2654435761u);
-        pthread_create(&threads[t], NULL, sup_grad_worker_fn, &ctxs[t]);
+        if (salmon_thread_create(&threads[t], SALMON_SEARCH_STACK_BYTES,
+                                 sup_grad_worker_fn, &ctxs[t]) == 0)
+            started[t] = true;
+        else
+            sup_grad_worker_fn(&ctxs[t]);   /* run this slice on the calling thread */
     }
 
     double total_loss      = 0.0;
     int    total_processed = 0;
     for (int t = 0; t < nthreads; t++) {
-        pthread_join(threads[t], NULL);
+        if (started[t]) salmon_thread_join(&threads[t]);
         sup_grad_add(grad_out, tgrads[t]);
         total_loss      += ctxs[t].partial_loss;
         total_processed += ctxs[t].n_processed;
         free(tgrads[t]);
     }
-    free(threads); free(ctxs); free(tgrads);
+    free(threads); free(started); free(ctxs); free(tgrads);
 
     /* Bug 3 fix: normalise by examples that were actually processed */
     return total_processed > 0 ? total_loss / (double)total_processed : 0.0;

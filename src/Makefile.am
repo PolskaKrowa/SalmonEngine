@@ -33,6 +33,7 @@ noinst_HEADERS = \
     $(top_srcdir)/include/bitboard.h \
     $(top_srcdir)/include/board.h \
     $(top_srcdir)/include/book.h \
+    $(top_srcdir)/include/compat.h \
     $(top_srcdir)/include/config.h \
     $(top_srcdir)/include/dist_tune.h \
     $(top_srcdir)/include/eval.h \
@@ -53,6 +54,7 @@ noinst_HEADERS = \
 ENGINE_SOURCES = \
     bitboard.c \
     board.c \
+    compat.c \
     movegen.c \
     nnue.c
 
@@ -85,12 +87,12 @@ tuna_SOURCES = \
     tune.c
 
 tuna_CFLAGS  = $(AM_CFLAGS) -DTUNE_STANDALONE
-tuna_LDADD   = -lm $(OPENBLAS_LIBS) -lpthread
+tuna_LDADD   = -lm $(OPENBLAS_LIBS)
 
 bin_PROGRAMS += suptuna
 suptuna_SOURCES = $(ENGINE_SOURCES) search.c eval.c tt.c uci.c book.c supervised_tune.c
 suptuna_CFLAGS  = $(AM_CFLAGS) -DSUPERVISED_STANDALONE
-suptuna_LDADD   = -lm $(OPENBLAS_LIBS) -lpthread
+suptuna_LDADD   = -lm $(OPENBLAS_LIBS)
 endif
 
 # ── Distributed tuner (bin/tunad) ────────────────────────────────────────
@@ -119,5 +121,5 @@ tunad_SOURCES = \
     dist_tune_main.c
 
 tunad_CFLAGS  = $(AM_CFLAGS) $(MPI_CFLAGS) $(OPENSSL_CFLAGS)
-tunad_LDADD   = -lm $(OPENBLAS_LIBS) -lpthread $(MPI_LIBS) $(OPENSSL_LIBS)
+tunad_LDADD   = -lm $(OPENBLAS_LIBS) $(MPI_LIBS) $(OPENSSL_LIBS)
 endif

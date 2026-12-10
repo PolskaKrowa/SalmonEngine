@@ -180,15 +180,6 @@ jobs:
           sudo apt-get install -y autoconf automake autoconf-archive \
             mingw-w64 gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64
 
-      - name: build pthreads4w
-        run: |
-          git clone https://github.com/jwinarske/pthreads4w.git
-          cd pthreads4w
-          sed -i "s/version\\.rc//g" CMakeLists.txt
-          cmake -S . -B build -DBUILD_TESTING=OFF \
-            -DCMAKE_BUILD_TYPE=Release
-          cmake --build build --target install --parallel
-
       - name: bootstrap
         run: autoreconf --install
 

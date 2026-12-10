@@ -27,8 +27,8 @@
  * Bucket index = (key % num_buckets).
  */
 
-#define _POSIX_C_SOURCE 200112L
 #include "tt.h"
+#include "compat.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -81,14 +81,14 @@ void tt_init(size_t size_mb) {
     TT_ENTRIES = buckets * TT_BUCKET_SLOTS;
     TT_MASK    = buckets - 1;
 
-    /* Aligned allocation.  posix_memalign gives us a 64-byte-aligned
+    /* Aligned allocation.  salmon_aligned_alloc gives us a 64-byte-aligned
      * base; the raw memory is *not* zeroed, so all entries have flag=0
      * (TT_NONE) by virtue of... actually, no — we MUST zero the flag
      * bytes so unused entries are not interpreted as TT_NONE-stored.
      * We zero on first-touch (NUMA-aware) below; in the single-threaded
      * case tt_new_search does the touch on thread 0. */
-    int rc = posix_memalign((void **)&TT, 64, TT_ENTRIES * sizeof(TTEntry));
-    if (rc != 0 || !TT) {
+    TT = salmon_aligned_alloc(64, TT_ENTRIES * sizeof(TTEntry));
+    if (!TT) {
         fprintf(stderr, "info string Failed to allocate TT (%zu MB)\n", size_mb);
         TT_SIZE = 0;
         TT_ENTRIES = 0;
@@ -119,7 +119,7 @@ void tt_init(size_t size_mb) {
 }
 
 void tt_free(void) {
-    free(TT);
+    salmon_aligned_free(TT);
     TT      = NULL;
     TT_SIZE = 0;
     TT_ENTRIES = 0;

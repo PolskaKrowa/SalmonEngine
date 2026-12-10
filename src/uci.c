@@ -9,9 +9,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <ctype.h>
-#include <strings.h>   /* strncasecmp */
-#include <pthread.h>
-#include <unistd.h>
+#include "compat.h"   /* threads, sleep, strncasecmp */
 
 /* Default TT size in MB.
  * For multi-threaded search, the TT fills up faster (N threads each
@@ -163,7 +161,7 @@ static SearchLimits g_limits;  /* allocated once, avoids stack VLA */
  * either `ponderhit` (convert to time-limited) or `stop`/new `go`
  * (abort and return best move).
  */
-static pthread_t g_search_thread;
+static salmon_thread_t g_search_thread;
 static Board    *g_search_board;     /* points to the main Board in uci_loop */
 static bool      g_search_running = false;
 
@@ -180,13 +178,18 @@ static void start_search_thread(Board *b) {
     g_search_board    = b;
     g_search_running  = true;
     g_limits.stop     = false;
-    pthread_create(&g_search_thread, NULL, search_thread_main, NULL);
+    if (salmon_thread_create(&g_search_thread, SALMON_SEARCH_STACK_BYTES,
+                             search_thread_main, NULL) != 0) {
+        /* Could not create a thread: search synchronously instead.
+         * (Pondering will block the UCI loop, but we still answer.) */
+        search_thread_main(NULL);
+    }
 }
 
 /* Wait for the search thread to finish (called after stop/ponderhit). */
 static void wait_for_search_thread(void) {
     if (g_search_running) {
-        pthread_join(g_search_thread, NULL);
+        salmon_thread_join(&g_search_thread);
         g_search_running = false;
     }
 }
@@ -337,7 +340,7 @@ static void handle_ponderhit(void) {
     /* Give the search a brief window to complete the current
      * iteration, then stop.  The GUI's subsequent `stop` will also
      * work if it arrives first. */
-    usleep(50 * 1000);  /* 50ms */
+    salmon_sleep_ms(50);
     g_limits.stop = true;
     wait_for_search_thread();
 }

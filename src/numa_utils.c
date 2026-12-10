@@ -1,12 +1,13 @@
 /*
- * numa_utils.c — NUMA topology detection and thread pinning (Linux only)
+ * numa_utils.c — NUMA topology detection and thread pinning (Linux, Windows)
  *
  * OPT-SMP-3: NUMA-aware thread pinning + multi-threaded TT first-touch.
  *
  * On multi-socket systems, the OS scheduler may migrate search threads
  * across sockets, causing cross-socket TT probes (high latency) and
  * cache locality loss.  This module:
- *   1. Detects NUMA topology from /sys/devices/system/node/
+ *   1. Detects NUMA topology (/sys/devices/system/node/ on Linux,
+ *      GetNumaHighestNodeNumber on Windows)
  *   2. Provides a function to bind the calling thread to a specific NUMA node
  *   3. Distributes threads across NUMA nodes proportionally
  *
@@ -16,22 +17,31 @@
  * Source: Stockfish `numa.h` (Daniel Infuehr); anemato.de/blog/nuca.
  */
 
-#define _GNU_SOURCE
-#include <sched.h>
+#if defined(__linux__)
+#  define _GNU_SOURCE
+#endif
+#include "numa_utils.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
-#include <unistd.h>
 
-/* Maximum NUMA nodes we support. */
-#define MAX_NUMA_NODES 64
+#if defined(__linux__)
+#  include <sched.h>
+#elif defined(_WIN32)
+#  ifndef _WIN32_WINNT
+#    define _WIN32_WINNT 0x0601   /* GetNumaNodeProcessorMaskEx: Windows 7+ */
+#  endif
+#  define WIN32_LEAN_AND_MEAN
+#  include <windows.h>
+#endif
 
-/* ──────────────────────────────────────────────
- *  Topology detection
- * ────────────────────────────────────────────── */
+#if defined(__linux__)
+/* ══════════════════════════════════════════════════════════════
+ *  Linux: topology from /sys, binding with sched_setaffinity
+ * ══════════════════════════════════════════════════════════════ */
 
 /* Count the number of NUMA nodes by reading /sys/devices/system/node/online.
- * Returns 1 if NUMA is not available (single-socket or non-Linux).
+ * Returns 1 if NUMA is not available (single-socket).
  * The format is "0-3" or "0,2,4" etc. */
 int numa_num_nodes(void) {
     FILE *f = fopen("/sys/devices/system/node/online", "r");
@@ -59,19 +69,18 @@ int numa_num_nodes(void) {
 }
 
 /* Read the CPU list for a NUMA node from
- * /sys/devices/system/node/nodeN/cpulist.
- * Fills the cpu_set_t with the CPUs on that node.
+ * /sys/devices/system/node/nodeN/cpulist into `mask`.
  * Returns the number of CPUs in the set, or 0 on failure. */
-int numa_node_cpus(int node, cpu_set_t *mask, size_t masksize) {
+static int numa_node_cpus(int node, cpu_set_t *mask) {
+    CPU_ZERO(mask);
     char path[128];
     snprintf(path, sizeof(path), "/sys/devices/system/node/node%d/cpulist", node);
     FILE *f = fopen(path, "r");
-    if (!f) { CPU_ZERO_S(masksize, mask); return 0; }
+    if (!f) return 0;
     char buf[512];
-    if (!fgets(buf, sizeof(buf), f)) { fclose(f); CPU_ZERO_S(masksize, mask); return 0; }
+    if (!fgets(buf, sizeof(buf), f)) { fclose(f); return 0; }
     fclose(f);
 
-    CPU_ZERO_S(masksize, mask);
     int count = 0;
     char *p = buf;
     while (*p) {
@@ -80,8 +89,8 @@ int numa_node_cpus(int node, cpu_set_t *mask, size_t masksize) {
         long b = a;
         if (*p == '-') b = strtol(p + 1, &p, 10);
         for (long c = a; c <= b; c++) {
-            if (c >= 0 && c < 1024) {
-                CPU_SET_S(c, masksize, mask);
+            if (c >= 0 && c < CPU_SETSIZE) {
+                CPU_SET((int)c, mask);
                 count++;
             }
         }
@@ -90,32 +99,48 @@ int numa_node_cpus(int node, cpu_set_t *mask, size_t masksize) {
     return count;
 }
 
-/* ──────────────────────────────────────────────
- *  Thread binding
- * ────────────────────────────────────────────── */
-
-/* Bind the calling thread to the CPUs in the given cpu_set_t.
- * Returns 0 on success, -1 on failure. */
-int numa_bind_to_cpuset(cpu_set_t *mask, size_t masksize) {
-    return sched_setaffinity(0, masksize, mask);
-}
-
 /* Bind the calling thread to NUMA node `node`.
- * Uses the node's CPU list to set the affinity mask.
  * Returns 0 on success, -1 on failure. */
 int numa_bind_to_node(int node) {
-    int max_cpus = 1024;
-    cpu_set_t *mask = CPU_ALLOC(max_cpus);
-    if (!mask) return -1;
-    size_t masksize = CPU_ALLOC_SIZE(max_cpus);
-    int n = numa_node_cpus(node, mask, masksize);
-    int rc = -1;
-    if (n > 0) {
-        rc = numa_bind_to_cpuset(mask, masksize);
-    }
-    CPU_FREE(mask);
-    return rc;
+    cpu_set_t mask;
+    if (numa_node_cpus(node, &mask) <= 0) return -1;
+    return sched_setaffinity(0, sizeof(mask), &mask) == 0 ? 0 : -1;
 }
+
+#elif defined(_WIN32)
+/* ══════════════════════════════════════════════════════════════
+ *  Windows: topology and binding via the NUMA / processor-group API
+ * ══════════════════════════════════════════════════════════════ */
+
+int numa_num_nodes(void) {
+    ULONG highest = 0;
+    if (!GetNumaHighestNodeNumber(&highest)) return 1;
+    return (int)highest + 1;
+}
+
+/* Bind the calling thread to every logical processor of NUMA node `node`.
+ * A node's processors always live inside a single processor group, so a
+ * GROUP_AFFINITY is sufficient (and, unlike SetThreadAffinityMask, it also
+ * works on machines with more than 64 logical processors).
+ * Returns 0 on success, -1 on failure. */
+int numa_bind_to_node(int node) {
+    GROUP_AFFINITY ga;
+    memset(&ga, 0, sizeof(ga));
+    if (!GetNumaNodeProcessorMaskEx((USHORT)node, &ga) || ga.Mask == 0)
+        return -1;
+    return SetThreadGroupAffinity(GetCurrentThread(), &ga, NULL) ? 0 : -1;
+}
+
+#else
+/* ══════════════════════════════════════════════════════════════
+ *  Other platforms (macOS, BSD, …): no NUMA support — single node,
+ *  binding is a no-op that reports failure.
+ * ══════════════════════════════════════════════════════════════ */
+
+int numa_num_nodes(void) { return 1; }
+int numa_bind_to_node(int node) { (void)node; return -1; }
+
+#endif
 
 /* ──────────────────────────────────────────────
  *  Thread distribution

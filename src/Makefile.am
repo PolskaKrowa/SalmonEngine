@@ -8,6 +8,7 @@ engine_SOURCES = \
     bitboard.c \
     board.c \
     book.c \
+    compat.c \
     eval.c \
     main.c \
     movegen.c \
@@ -31,6 +32,7 @@ tuna_SOURCES = \
     tune.c \
     bitboard.c \
     board.c \
+    compat.c \
     movegen.c
 
 tuna_CFLAGS  = $(AM_CFLAGS) -DTUNE_STANDALONE

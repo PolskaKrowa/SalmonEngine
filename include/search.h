@@ -101,7 +101,7 @@ static const int COUNTER_HIST_MAX = 16384;  /* |score| clamp before store */
 /* ── Per-search state ── */
 typedef struct {
     SearchLimits *limits;
-    long          start_time_ms;   /* wall-clock start, milliseconds */
+    int64_t       start_time_ms;   /* wall-clock start, milliseconds */
     int           allotted_ms;     /* optimum time — soft limit */
     int           max_time_ms;     /* hard limit (>= allotted_ms) */
 

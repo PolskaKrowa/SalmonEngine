@@ -22,8 +22,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
-#include <pthread.h>
 #include <time.h>
+#include "compat.h"
 
 /* ── Threading ───────────────────────────────────────────────────────── */
 #define MAX_TUNE_THREADS 128
@@ -1259,14 +1259,13 @@ void self_play_worker(const EvalWeights *w, int num_games, int depth, PosDataset
         return;
     }
 
-    pthread_t   threads[MAX_TUNE_THREADS];
-    SelfPlayCtx ctxs[MAX_TUNE_THREADS];
+    salmon_thread_t threads[MAX_TUNE_THREADS];
+    bool            started[MAX_TUNE_THREADS] = {false};
+    SelfPlayCtx     ctxs[MAX_TUNE_THREADS];
     int base  = num_games / nthreads;
     int extra = num_games % nthreads;
 
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, 64 * 1024 * 1024); /* 64 MB — qsearch can recurse deep */
+    const size_t stack_bytes = (size_t)64 * 1024 * 1024; /* 64 MB — qsearch can recurse deep */
 
     for (int t = 0; t < nthreads; t++) {
         ctxs[t].w         = w;
@@ -1274,13 +1273,18 @@ void self_play_worker(const EvalWeights *w, int num_games, int depth, PosDataset
         ctxs[t].depth     = depth;
         ctxs[t].seed      = (unsigned int)(time(NULL) ^ (unsigned int)(t * 2654435761u));
         ctxs[t].out_ds    = NULL;
-        pthread_create(&threads[t], &attr, self_play_thread_fn, &ctxs[t]);
+        if (salmon_thread_create(&threads[t], stack_bytes,
+                                 self_play_thread_fn, &ctxs[t]) != 0) {
+            /* Could not start a worker: run its share on this thread. */
+            self_play_thread_fn(&ctxs[t]);
+        } else {
+            started[t] = true;
+        }
     }
-    pthread_attr_destroy(&attr);
 
     /* Join threads and merge their private datasets into *ds */
     for (int t = 0; t < nthreads; t++) {
-        pthread_join(threads[t], NULL);
+        if (started[t]) salmon_thread_join(&threads[t]);
         PosDataset *src = ctxs[t].out_ds;
         if (!src) continue;
         int to_copy = src->count;
@@ -1343,8 +1347,9 @@ static double compute_error(const EvalWeights *w, PosDataset *ds) {
         return err / (double)ds->count;
     }
 
-    pthread_t      threads[MAX_TUNE_THREADS];
-    ErrWorkerCtx   ctxs[MAX_TUNE_THREADS];
+    salmon_thread_t threads[MAX_TUNE_THREADS];
+    bool            started[MAX_TUNE_THREADS] = {false};
+    ErrWorkerCtx    ctxs[MAX_TUNE_THREADS];
     int slice = ds->count / nthreads;
 
     for (int t = 0; t < nthreads; t++) {
@@ -1353,12 +1358,15 @@ static double compute_error(const EvalWeights *w, PosDataset *ds) {
         ctxs[t].start        = t * slice;
         ctxs[t].end          = (t == nthreads - 1) ? ds->count : (t + 1) * slice;
         ctxs[t].partial_err  = 0.0;
-        pthread_create(&threads[t], NULL, err_worker_fn, &ctxs[t]);
+        if (salmon_thread_create(&threads[t], 0, err_worker_fn, &ctxs[t]) != 0)
+            err_worker_fn(&ctxs[t]);   /* run this slice on the calling thread */
+        else
+            started[t] = true;
     }
 
     double total = 0.0;
     for (int t = 0; t < nthreads; t++) {
-        pthread_join(threads[t], NULL);
+        if (started[t]) salmon_thread_join(&threads[t]);
         total += ctxs[t].partial_err;
     }
     return total / (double)ds->count;

@@ -184,6 +184,7 @@ jobs:
         run: |
           git clone https://github.com/jwinarske/pthreads4w.git
           cd pthreads4w
+          (Get-Content CMakeLists.txt) -replace 'version\.rc','' | Set-Content CMakeLists.txt
           cmake -S . -B build -DBUILD_TESTING=OFF \
             -DCMAKE_BUILD_TYPE=Release
           cmake --build build --target install --parallel

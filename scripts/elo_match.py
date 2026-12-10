@@ -80,10 +80,10 @@ def run_cutechess(engine_a: str, engine_b: str,
         "cutechess-cli",
         "-concurrency", str(os.cpu_count() or 2),
         "-games",       str(rounds),
-        "-rounds",      "1",
+        "-rounds",      "2",                 # each opening, both colours
         "-variant",     "standard",
-        "-engine",      f"name={name_a}", f"cmd={engine_a}", "depth=15",
-        "-engine",      f"name={name_b}", f"cmd={engine_b}", "depth=15",
+        "-engine",      f"name={name_a}", f"cmd={engine_a}",
+        "-engine",      f"name={name_b}", f"cmd={engine_b}",
         "-each",        "proto=uci", f"tc={time_control}",
     ]
     if openings:

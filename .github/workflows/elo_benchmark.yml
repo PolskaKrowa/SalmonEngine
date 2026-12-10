@@ -221,8 +221,8 @@ jobs:
             --engine-b /tmp/engine-main \
             --name-a   "branch" \
             --name-b   "main" \
-            --time-control "inf" \
-            --rounds    30 \
+            --time-control "10+0.1" \
+            --rounds   50 \
             --history  "elo_history/${{ github.ref_name }}.jsonl" \
             --branch   "${{ github.ref_name }}" \
             --commit-sha    "${{ github.sha }}" \

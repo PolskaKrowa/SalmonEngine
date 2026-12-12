@@ -316,7 +316,10 @@ void unmake_move(Board *b) {
     b->ep_sq     = u->ep_sq;
     b->castle    = u->castle;
     b->halfmove  = u->halfmove;
-    b->hash      = u->hash;
+    /* NOTE: do NOT restore b->hash here yet.  The put_piece / move_piece /
+     * remove_piece calls below each XOR the hash incrementally, which would
+     * corrupt a restored hash.  Restore the saved hash at the very end,
+     * after all piece operations are done. */
     b->ply--;
     if (us == BLACK) b->fullmove--;
 
@@ -355,6 +358,9 @@ void unmake_move(Board *b) {
         Square rt = (us == WHITE) ? A1 : A8;
         move_piece(b, us, ROOK, rf, rt);
     }
+
+    /* Now restore the saved hash — after all piece ops are done. */
+    b->hash = u->hash;
 }
 
 /* ──────────────────────────────────────────────

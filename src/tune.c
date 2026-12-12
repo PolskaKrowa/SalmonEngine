@@ -692,6 +692,9 @@ void train_on_dataset(NNUENet *net, ReplayBuffer *rb,
 
 #define INF 30000
 
+/* Plies of quiescence search below the nominal depth in alphabeta_nnue. */
+#define TUNE_QS_DEPTH 6
+
 /* Lightweight per-iteration dataset — only lives until positions are pushed
  * into the replay buffer, then freed. */
 typedef struct {
@@ -702,9 +705,22 @@ typedef struct {
 
 PosDataset *create_dataset(void) {
     PosDataset *ds = malloc(sizeof(PosDataset));
+    if (!ds) { perror("create_dataset"); exit(1); }
     ds->cap        = 500000;
     ds->positions  = malloc((size_t)ds->cap * sizeof(TunePos));
     ds->count      = 0;
+    if (!ds->positions) {
+        /* Each TunePos embeds a whole Board (~8.6 KB), so one dataset is
+         * several GB of address space, and every self-play thread has its
+         * own.  Fail with a clear message rather than crashing later on a
+         * NULL pointer. */
+        fprintf(stderr,
+                "create_dataset: cannot allocate %.1f GB for %d positions. "
+                "Use fewer threads or reduce the dataset capacity.\n",
+                (double)ds->cap * (double)sizeof(TunePos) / (1024.0 * 1024.0 * 1024.0),
+                ds->cap);
+        exit(1);
+    }
     return ds;
 }
 
@@ -782,7 +798,7 @@ static Move tune_pick(Move *moves, int *scores, int count, int idx) {
 
 static int alphabeta_nnue(Board *b, int depth, int alpha, int beta,
                           Move *best_move) {
-    if (depth == 0) return qsearch_nnue(b, alpha, beta, 6);
+    if (depth == 0) return qsearch_nnue(b, alpha, beta, TUNE_QS_DEPTH);
 
     MoveList ml;
     gen_moves(b, &ml);
@@ -956,8 +972,21 @@ static void play_game(PosDataset *ds, int search_depth, double temperature,
         make_move(&b, ml.moves[legal[tune_rand(seed) % n]]);
     }
 
+    /* A Board keeps its undo stack in a fixed array of MAX_PLY entries, and
+     * the game is played on ONE Board, so every game ply uses up an entry
+     * (the 4 random opening plies included).  The search below the current
+     * position then needs search_depth + TUNE_QS_DEPTH more.  If that ever
+     * exceeds MAX_PLY, make_move() silently clamps the stack index and a
+     * later unmake_move() pops the wrong undo record, corrupting the board
+     * (pieces land on wrong squares, a king can disappear, and the NNUE
+     * feature lookup then indexes far outside the network -> SIGSEGV).
+     * Stop the game as a draw before that can happen.  (The NNUE
+     * accumulator stack, also MAX_PLY deep and indexed by b.ply, has the
+     * same limit.) */
+    const int search_reach = search_depth + TUNE_QS_DEPTH + 2;
+
     double result = 0.5;
-    while (ply < MAX_GAME_PLY) {
+    while (ply < MAX_GAME_PLY && b.hist_idx + search_reach < MAX_PLY) {
         Move best  = NULL_MOVE;
         int  score = root_search_sampled(&b, search_depth, temperature,
                                          seed, &best);

@@ -272,6 +272,10 @@ void nnue_accum_update(const NNUENet *net, NNUEAccum *acc, int pov,
  */
 int nnue_eval_from_accum(const NNUENet *net, const NNUEAccum *acc, int stm);
 
+/* Straightforward (dense) reference implementation of the same function.
+ * Kept for differential testing of the optimised nnue_eval_from_accum(). */
+int nnue_eval_from_accum_ref(const NNUENet *net, const NNUEAccum *acc, int stm);
+
 /*
  * Full evaluation: refresh the accumulator then run the forward pass.
  * Returns centipawns from the side-to-move's perspective.

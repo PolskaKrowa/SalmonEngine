@@ -120,6 +120,6 @@ tunad_SOURCES = \
     dist_tune.c \
     dist_tune_main.c
 
-tunad_CFLAGS  = $(AM_CFLAGS) $(MPI_CFLAGS) $(OPENSSL_CFLAGS)
+tunad_CFLAGS  = $(AM_CFLAGS) -DTUNE_DISTRIBUTED $(MPI_CFLAGS) $(OPENSSL_CFLAGS)
 tunad_LDADD   = -lm $(OPENBLAS_LIBS) $(MPI_LIBS) $(OPENSSL_LIBS)
 endif

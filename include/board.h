@@ -107,6 +107,13 @@ void unmake_null_move(Board *b);
 
 /* Utility */
 bool is_square_attacked(const Board *b, Square sq, Color attacker);
+
+/* OPT-PIN: same as is_square_attacked but with a caller-supplied
+ * occupancy bitboard.  Used by is_legal_fast() to test king moves
+ * with the king itself removed from occupancy (so x-rays through
+ * the king's old square are detected). */
+bool is_square_attacked_with_occ(const Board *b, Square sq, Color attacker,
+                                  Bitboard occ);
 bool in_check(const Board *b);
 
 /* Perft (for testing correctness) */

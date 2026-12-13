@@ -136,14 +136,36 @@ static void refresh_pov(const NNUENet *net, const Board *b, NNUEAccum *acc,
                          int pov) {
     acc->king_sq[pov] = king_square(b, pov);
 
-    /* Initialise from bias vector */
-    memcpy(acc->acc[pov], net->ft_bias, NNUE_L1 * sizeof(float));
-
-    /* Sum in the FT row for each active feature */
     int features[32];
     int n = nnue_get_features(b, pov, features);
+    float *dst = acc->acc[pov];
+
+#if NNUE_USE_AVX2
+    /* Register-blocked: keep a 128-float slice of the accumulator in 16
+     * ymm registers while ALL active feature rows are added into it, then
+     * store it once.  The per-row version loaded and stored the whole 4 KB
+     * accumulator for every feature (2 loads + 1 store per vector add);
+     * this does 1 load per vector add and a single store per slice.
+     * The additions still happen in the same order (bias, then features in
+     * list order), so the result is bit-identical. */
+    enum { BLK = 16 };                       /* ymm registers per slice */
+    for (int k = 0; k < NNUE_L1; k += BLK * 8) {
+        __m256 r[BLK];
+        for (int j = 0; j < BLK; j++)
+            r[j] = _mm256_loadu_ps(&net->ft_bias[k + j * 8]);
+        for (int i = 0; i < n; i++) {
+            const float *row = &net->ft_weight[features[i]][k];
+            for (int j = 0; j < BLK; j++)
+                r[j] = _mm256_add_ps(r[j], _mm256_loadu_ps(&row[j * 8]));
+        }
+        for (int j = 0; j < BLK; j++)
+            _mm256_storeu_ps(&dst[k + j * 8], r[j]);
+    }
+#else
+    memcpy(dst, net->ft_bias, NNUE_L1 * sizeof(float));
     for (int i = 0; i < n; i++)
-        nnue_ft_add_row(acc->acc[pov], net->ft_weight[features[i]]);
+        nnue_ft_add_row(dst, net->ft_weight[features[i]]);
+#endif
     acc->dirty[pov] = false;
 }
 
@@ -168,21 +190,19 @@ void nnue_accum_update(const NNUENet *net, NNUEAccum *acc, int pov,
     float *a = acc->acc[pov];
 
 #if NNUE_USE_AVX2
-    for (int i = 0; i < n_add; i++) {
-        const float *row = net->ft_weight[add_feats[i]];
-        for (int k = 0; k < NNUE_L1; k += 8) {
-            __m256 av = _mm256_loadu_ps(&a[k]);
-            __m256 rv = _mm256_loadu_ps(&row[k]);
-            _mm256_storeu_ps(&a[k], _mm256_add_ps(av, rv));
-        }
-    }
-    for (int i = 0; i < n_rem; i++) {
-        const float *row = net->ft_weight[rem_feats[i]];
-        for (int k = 0; k < NNUE_L1; k += 8) {
-            __m256 av = _mm256_loadu_ps(&a[k]);
-            __m256 rv = _mm256_loadu_ps(&row[k]);
-            _mm256_storeu_ps(&a[k], _mm256_sub_ps(av, rv));
-        }
+    /* One pass over the accumulator: load each vector once, apply every
+     * add then every subtract (same order as before → bit-identical), and
+     * store it once.  Previously each feature change was its own pass. */
+    const float *add_rows[8], *rem_rows[8];
+    for (int i = 0; i < n_add; i++) add_rows[i] = net->ft_weight[add_feats[i]];
+    for (int i = 0; i < n_rem; i++) rem_rows[i] = net->ft_weight[rem_feats[i]];
+    for (int k = 0; k < NNUE_L1; k += 8) {
+        __m256 av = _mm256_loadu_ps(&a[k]);
+        for (int i = 0; i < n_add; i++)
+            av = _mm256_add_ps(av, _mm256_loadu_ps(&add_rows[i][k]));
+        for (int i = 0; i < n_rem; i++)
+            av = _mm256_sub_ps(av, _mm256_loadu_ps(&rem_rows[i][k]));
+        _mm256_storeu_ps(&a[k], av);
     }
 #else
     for (int i = 0; i < n_add; i++) {
@@ -214,7 +234,7 @@ void nnue_accum_update(const NNUENet *net, NNUEAccum *acc, int pov,
  *
  * Falls back to the scalar loop when AVX2 is unavailable.
  */
-int nnue_eval_from_accum(const NNUENet *net, const NNUEAccum *acc, int stm) {
+int nnue_eval_from_accum_ref(const NNUENet *net, const NNUEAccum *acc, int stm) {
     if (net == NULL || acc == NULL) return 0;
 
     /* Step 1: SCReLU + concat the two accumulator halves into x[0..2*NNUE_L1). */
@@ -312,6 +332,148 @@ int nnue_eval_from_accum(const NNUENet *net, const NNUEAccum *acc, int stm) {
     return (int)lroundf(out * NNUE_OUTPUT_SCALE);
 }
 
+#if NNUE_USE_AVX2
+/*
+ * Fast evaluation from an accumulator (AVX2 + FMA).
+ *
+ * The L1 layer (2048 → 32) is memory-bound: every input streams a 128-byte
+ * weight row from L2, and the whole matrix is 256 KB.  SCReLU = clamp(x,0,1)²
+ * is exactly 0 for every accumulator unit that is ≤ 0, and those inputs
+ * contribute nothing — so we collect the non-zero inputs into a compact list
+ * and only touch the weight rows of those.  Traffic (and FMA count) scales
+ * with the activation density instead of always being the worst case.
+ *
+ * Two independent sets of accumulators hide FMA latency.  The summation
+ * order differs from the reference implementation, so results can differ in
+ * the last float bit(s) — see nnue_eval_from_accum_ref() and the
+ * differential test.
+ */
+_Static_assert(NNUE_L2 == 32 && NNUE_L3 == 32, "AVX2 eval assumes 32-wide hidden layers");
+
+/* Left-pack table: for an 8-bit lane mask, the lane indices of the set bits
+ * in ascending order (padding ignored).  Lets us compact the non-zero
+ * inputs of a 8-wide vector without a data-dependent branch — the previous
+ * "for each set bit" loop mispredicted about once per vector. */
+static uint8_t g_leftpack[256][8];
+
+__attribute__((constructor))
+static void leftpack_init(void) {
+    for (int m = 0; m < 256; m++) {
+        int n = 0;
+        for (int j = 0; j < 8; j++)
+            if (m & (1 << j)) g_leftpack[m][n++] = (uint8_t)j;
+        while (n < 8) g_leftpack[m][n++] = 0;
+    }
+}
+
+int nnue_eval_from_accum(const NNUENet *net, const NNUEAccum *acc, int stm) {
+    if (net == NULL || acc == NULL) return 0;
+
+    const float *halves[2] = { acc->acc[stm], acc->acc[stm ^ 1] };
+    const __m256 zero = _mm256_setzero_ps();
+    const __m256 one  = _mm256_set1_ps(1.0f);
+
+    /* Step 1: SCReLU + gather the non-zero inputs (index, value). */
+    int   xi[2 * NNUE_L1 + 8];      /* +8: the packed store writes a full vector */
+    float xv[2 * NNUE_L1 + 8];
+    int   cnt = 0;
+    const __m256i lane_ids = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    for (int h = 0; h < 2; h++) {
+        const float *a_ptr = halves[h];
+        const int    base  = h * NNUE_L1;
+        for (int k = 0; k < NNUE_L1; k += 8) {
+            __m256 c  = _mm256_min_ps(_mm256_max_ps(_mm256_loadu_ps(&a_ptr[k]), zero), one);
+            __m256 sq = _mm256_mul_ps(c, c);
+            unsigned mask = (unsigned)_mm256_movemask_ps(_mm256_cmp_ps(c, zero, _CMP_GT_OQ));
+            /* Branchless left-pack: move the active lanes to the front, store
+             * the whole vector at the current end of the list, then advance
+             * by the number of active lanes (the tail is overwritten next). */
+            __m256i perm = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)g_leftpack[mask]));
+            _mm256_storeu_ps(&xv[cnt], _mm256_permutevar8x32_ps(sq, perm));
+            __m256i idx = _mm256_add_epi32(lane_ids, _mm256_set1_epi32(base + k));
+            _mm256_storeu_si256((__m256i *)&xi[cnt], _mm256_permutevar8x32_epi32(idx, perm));
+            cnt += __builtin_popcount(mask);
+        }
+    }
+
+    /* Step 2: L1 over the non-zero inputs only. */
+    __m256 a0 = _mm256_loadu_ps(&net->l1_bias[0]);
+    __m256 a1 = _mm256_loadu_ps(&net->l1_bias[8]);
+    __m256 a2 = _mm256_loadu_ps(&net->l1_bias[16]);
+    __m256 a3 = _mm256_loadu_ps(&net->l1_bias[24]);
+    __m256 b0 = zero, b1 = zero, b2 = zero, b3 = zero;
+    int i = 0;
+    for (; i + 1 < cnt; i += 2) {
+        const float *w0 = net->l1_weight[xi[i]];
+        const float *w1 = net->l1_weight[xi[i + 1]];
+        __m256 x0 = _mm256_set1_ps(xv[i]);
+        __m256 x1 = _mm256_set1_ps(xv[i + 1]);
+        a0 = _mm256_fmadd_ps(x0, _mm256_loadu_ps(&w0[0]),  a0);
+        b0 = _mm256_fmadd_ps(x1, _mm256_loadu_ps(&w1[0]),  b0);
+        a1 = _mm256_fmadd_ps(x0, _mm256_loadu_ps(&w0[8]),  a1);
+        b1 = _mm256_fmadd_ps(x1, _mm256_loadu_ps(&w1[8]),  b1);
+        a2 = _mm256_fmadd_ps(x0, _mm256_loadu_ps(&w0[16]), a2);
+        b2 = _mm256_fmadd_ps(x1, _mm256_loadu_ps(&w1[16]), b2);
+        a3 = _mm256_fmadd_ps(x0, _mm256_loadu_ps(&w0[24]), a3);
+        b3 = _mm256_fmadd_ps(x1, _mm256_loadu_ps(&w1[24]), b3);
+    }
+    if (i < cnt) {
+        const float *w0 = net->l1_weight[xi[i]];
+        __m256 x0 = _mm256_set1_ps(xv[i]);
+        a0 = _mm256_fmadd_ps(x0, _mm256_loadu_ps(&w0[0]),  a0);
+        a1 = _mm256_fmadd_ps(x0, _mm256_loadu_ps(&w0[8]),  a1);
+        a2 = _mm256_fmadd_ps(x0, _mm256_loadu_ps(&w0[16]), a2);
+        a3 = _mm256_fmadd_ps(x0, _mm256_loadu_ps(&w0[24]), a3);
+    }
+    a0 = _mm256_add_ps(a0, b0);  a1 = _mm256_add_ps(a1, b1);
+    a2 = _mm256_add_ps(a2, b2);  a3 = _mm256_add_ps(a3, b3);
+
+    /* SCReLU on h1, kept in registers → broadcast into layer 2. */
+    float h1[NNUE_L2] __attribute__((aligned(32)));
+    a0 = _mm256_min_ps(_mm256_max_ps(a0, zero), one);
+    a1 = _mm256_min_ps(_mm256_max_ps(a1, zero), one);
+    a2 = _mm256_min_ps(_mm256_max_ps(a2, zero), one);
+    a3 = _mm256_min_ps(_mm256_max_ps(a3, zero), one);
+    _mm256_store_ps(&h1[0],  _mm256_mul_ps(a0, a0));
+    _mm256_store_ps(&h1[8],  _mm256_mul_ps(a1, a1));
+    _mm256_store_ps(&h1[16], _mm256_mul_ps(a2, a2));
+    _mm256_store_ps(&h1[24], _mm256_mul_ps(a3, a3));
+
+    /* Step 3: L2 (32 → 32), vectorised across the 32 outputs. */
+    __m256 c0 = _mm256_loadu_ps(&net->l2_bias[0]);
+    __m256 c1 = _mm256_loadu_ps(&net->l2_bias[8]);
+    __m256 c2 = _mm256_loadu_ps(&net->l2_bias[16]);
+    __m256 c3 = _mm256_loadu_ps(&net->l2_bias[24]);
+    for (int k = 0; k < NNUE_L2; k++) {
+        const float *w = net->l2_weight[k];
+        __m256 hk = _mm256_set1_ps(h1[k]);
+        c0 = _mm256_fmadd_ps(hk, _mm256_loadu_ps(&w[0]),  c0);
+        c1 = _mm256_fmadd_ps(hk, _mm256_loadu_ps(&w[8]),  c1);
+        c2 = _mm256_fmadd_ps(hk, _mm256_loadu_ps(&w[16]), c2);
+        c3 = _mm256_fmadd_ps(hk, _mm256_loadu_ps(&w[24]), c3);
+    }
+    float h2[NNUE_L3] __attribute__((aligned(32)));
+    c0 = _mm256_min_ps(_mm256_max_ps(c0, zero), one);
+    c1 = _mm256_min_ps(_mm256_max_ps(c1, zero), one);
+    c2 = _mm256_min_ps(_mm256_max_ps(c2, zero), one);
+    c3 = _mm256_min_ps(_mm256_max_ps(c3, zero), one);
+    _mm256_store_ps(&h2[0],  _mm256_mul_ps(c0, c0));
+    _mm256_store_ps(&h2[8],  _mm256_mul_ps(c1, c1));
+    _mm256_store_ps(&h2[16], _mm256_mul_ps(c2, c2));
+    _mm256_store_ps(&h2[24], _mm256_mul_ps(c3, c3));
+
+    /* Step 4: output layer. */
+    float out = net->l3_bias;
+    for (int j = 0; j < NNUE_L3; j++)
+        out += net->l3_weight[j] * h2[j];
+    return (int)lroundf(out * NNUE_OUTPUT_SCALE);
+}
+#else
+int nnue_eval_from_accum(const NNUENet *net, const NNUEAccum *acc, int stm) {
+    return nnue_eval_from_accum_ref(net, acc, stm);
+}
+#endif
+
 /* ── High-level evaluation ───────────────────────────────────────── */
 int nnue_eval(const NNUENet *net, const Board *b) {
     if (!net || !b) return 0;
@@ -328,7 +490,10 @@ static float rand_uniform(unsigned int *seed, float lo, float hi) {
 }
 
 void nnue_init_random(NNUENet *net) {
-    unsigned int seed = (unsigned int)time(NULL);
+    /* $TUNE_SEED makes tuner runs reproducible (see tune.c). */
+    const char *seed_env = getenv("TUNE_SEED");
+    unsigned int seed = seed_env ? (unsigned int)strtoul(seed_env, NULL, 10)
+                                 : (unsigned int)time(NULL);
     float a;
 
     /* Feature transformer: Kaiming-uniform, fan_in = NNUE_FT_IN */
@@ -539,7 +704,10 @@ void nnue_acc_deactivate(void) {
 }
 
 int nnue_eval_positional(const Board *b) {
-    if (!g_nnue || !g_acc_stack) return 0;
+    if (!g_nnue) return 0;
+    /* No accumulator stack allocated (never initialised on this thread):
+     * evaluate from scratch rather than report "unavailable". */
+    if (!g_acc_stack) return nnue_eval(g_nnue, b);
     /* Defensive: if the incremental stack is out of sync (evaluate called
      * outside the search, or the root ply exceeds the stack depth), fall
      * back to a full non-incremental evaluation. The previous version

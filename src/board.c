@@ -179,18 +179,38 @@ void board_print(const Board *b) {
  *  Attack detection
  * ────────────────────────────────────────────── */
 bool is_square_attacked(const Board *b, Square sq, Color attacker) {
+    /* Protect against invalid square (NO_SQ may be 64 or use a sentinel);
+     * guard against any out-of-range value to avoid indexing attack tables. */
+    if ((unsigned)sq >= 64) return false;
+
     Bitboard occ = b->occ[2];
-     /* Protect against invalid square (NO_SQ may be 64 or use sentinel like -1)
-         Guard against any out-of-range value to avoid indexing attack tables. */
-     if ((unsigned)sq >= 64) return false;
 
     if (PAWN_ATTACKS[attacker ^ 1][sq] & b->pieces[attacker][PAWN])   return true;
     if (KNIGHT_ATTACKS[sq]             & b->pieces[attacker][KNIGHT])  return true;
     if (KING_ATTACKS[sq]               & b->pieces[attacker][KING])    return true;
-    if (bishop_attacks(sq, occ)        & (b->pieces[attacker][BISHOP]
-                                        | b->pieces[attacker][QUEEN])) return true;
-    if (rook_attacks(sq, occ)          & (b->pieces[attacker][ROOK]
-                                        | b->pieces[attacker][QUEEN])) return true;
+
+    /* Slider checks — gated on enemy material so we skip the slider
+     * lookup entirely when there is nothing to find. */
+    Bitboard diag_attackers = b->pieces[attacker][BISHOP] | b->pieces[attacker][QUEEN];
+    if (diag_attackers && (bishop_attacks(sq, occ) & diag_attackers)) return true;
+    Bitboard orth_attackers = b->pieces[attacker][ROOK]   | b->pieces[attacker][QUEEN];
+    if (orth_attackers && (rook_attacks(sq, occ)   & orth_attackers)) return true;
+    return false;
+}
+
+/* OPT-PIN: occupancy-parameterised version for king-move legality. */
+bool is_square_attacked_with_occ(const Board *b, Square sq, Color attacker,
+                                  Bitboard occ) {
+    if ((unsigned)sq >= 64) return false;
+
+    if (PAWN_ATTACKS[attacker ^ 1][sq] & b->pieces[attacker][PAWN])   return true;
+    if (KNIGHT_ATTACKS[sq]             & b->pieces[attacker][KNIGHT])  return true;
+    if (KING_ATTACKS[sq]               & b->pieces[attacker][KING])    return true;
+
+    Bitboard diag_attackers = b->pieces[attacker][BISHOP] | b->pieces[attacker][QUEEN];
+    if (diag_attackers && (bishop_attacks(sq, occ) & diag_attackers)) return true;
+    Bitboard orth_attackers = b->pieces[attacker][ROOK]   | b->pieces[attacker][QUEEN];
+    if (orth_attackers && (rook_attacks(sq, occ)   & orth_attackers)) return true;
     return false;
 }
 
